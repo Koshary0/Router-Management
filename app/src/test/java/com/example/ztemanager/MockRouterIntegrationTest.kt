@@ -474,7 +474,7 @@ class MockRouterIntegrationTest {
     private fun dhcpPage(): String = """
         <html><head><title>ZXHN H108N V2.5</title></head><body>
         <script language=javascript>Transfer_meaning('HostName0','Pixel');</script>
-        <script language=javascript>Transfer_meaning('IPAddr0','192.168.1.5');</script>
+        <script language=javascript>Transfer_meaning('IPAddr0','192\x2e168\x2e1\x2e5');</script>
         <script language=javascript>Transfer_meaning('MACAddr0','AA\x3aBB\x3aCC\x3aDD\x3aEE\x3a01');</script>
         <script language=javascript>Transfer_meaning('ExpiredTime0','3600');</script>
         </body></html>

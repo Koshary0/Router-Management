@@ -630,7 +630,9 @@ class ZteRouterClient(
 
             val devices = indices.mapNotNull { idx ->
                 val mac = decodeZteEscapes(map["MACAddr$idx"].orEmpty())
-                val ip = map["IPAddr$idx"].orEmpty()
+                // The firmware \xHH-escapes IPs too (192\x2e168\x2e1\x2e2) —
+                // decode exactly like MAC/hostname or the list shows raw escapes.
+                val ip = decodeZteEscapes(map["IPAddr$idx"].orEmpty())
                 if (mac.isBlank() && ip.isBlank()) return@mapNotNull null
                 ConnectedDevice(
                     hostName = decodeZteEscapes(map["HostName$idx"].orEmpty())
