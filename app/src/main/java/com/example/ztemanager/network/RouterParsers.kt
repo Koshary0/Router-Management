@@ -179,6 +179,194 @@ internal fun parseDslStats(html: String): DslStats {
     )
 }
 
+/**
+ * Decodes the HTML entities that appear in router form values
+ * (&amp; &quot; &#39; &apos; &lt; &gt; and numeric &#NN; / &#xNN;).
+ * &amp; is decoded last so already-escaped text is not decoded twice.
+ */
+internal fun decodeHtmlEntities(input: String): String {
+    var out = input
+    out = Regex("""&#x([0-9A-Fa-f]+);""").replace(out) { m ->
+        m.groupValues[1].toIntOrNull(16)?.toChar()?.toString() ?: m.value
+    }
+    out = Regex("""&#(\d+);""").replace(out) { m ->
+        m.groupValues[1].toIntOrNull()?.toChar()?.toString() ?: m.value
+    }
+    out = out.replace("&quot;", "\"")
+        .replace("&#39;", "'")
+        .replace("&apos;", "'")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+    out = out.replace("&amp;", "&")
+    return out
+}
+
+/** Full value decoding for form field values: HTML entities + ZTE \xHH escapes. */
+private fun decodeFieldValue(raw: String): String = decodeZteEscapes(decodeHtmlEntities(raw))
+
+/** Reads one attribute (double-quoted, single-quoted or bare) from an HTML tag. */
+private fun attrValue(tag: String, attr: String): String? {
+    val m = Regex(
+        """\b$attr\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))""",
+        RegexOption.IGNORE_CASE
+    ).find(tag) ?: return null
+    return m.groupValues[1].ifEmpty { m.groupValues[2].ifEmpty { m.groupValues[3] } }
+        .takeIf { it.isNotEmpty() || m.groupValues[1].isNotEmpty() || m.groupValues[2].isNotEmpty() }
+        ?: ""
+}
+
+/**
+ * Returns the inner HTML of the `<form>` whose name attribute equals
+ * [formName] (case-insensitive). Router pages carry three forms (fLogin,
+ * flogout, fSubmit) and write operations must only ever use fSubmit's
+ * fields, so this isolation matters. If no form with that name exists,
+ * the whole page is returned as a fallback.
+ */
+internal fun extractFormBlock(html: String, formName: String = "fSubmit"): String {
+    val formTag = Regex("""<form\b[^>]*>""", RegexOption.IGNORE_CASE)
+    for (match in formTag.findAll(html)) {
+        val name = attrValue(match.value, "name") ?: attrValue(match.value, "id") ?: continue
+        if (!name.equals(formName, ignoreCase = true)) continue
+        val start = match.range.last + 1
+        val close = Regex("""</form\s*>""", RegexOption.IGNORE_CASE)
+            .find(html, start)?.range?.first ?: html.length
+        return html.substring(start, close)
+    }
+    return html
+}
+
+/**
+ * Collects the submittable fields of one form (default fSubmit) exactly
+ * the way a browser would send them:
+ * - `<input>`: name/value; submit/button/image/file/reset are skipped;
+ *   checkbox/radio are included ONLY when checked (default value "on").
+ * - `<select>`: the option marked selected, or the first option.
+ * - `<textarea>`: its text content.
+ * Values are entity- and \xHH-decoded. Document order is preserved.
+ */
+internal fun parseFormFields(
+    html: String,
+    formName: String = "fSubmit"
+): LinkedHashMap<String, String> {
+    val block = extractFormBlock(html, formName)
+    val found = mutableListOf<Triple<Int, String, String>>()
+
+    val inputTag = Regex("""<input\b[^>]*>""", RegexOption.IGNORE_CASE)
+    inputTag.findAll(block).forEach { tag ->
+        val name = attrValue(tag.value, "name") ?: return@forEach
+        val type = (attrValue(tag.value, "type") ?: "text").lowercase()
+        if (type in setOf("submit", "button", "image", "file", "reset")) return@forEach
+        if (type == "checkbox" || type == "radio") {
+            val checked = Regex("""\bchecked\b""", RegexOption.IGNORE_CASE)
+                .containsMatchIn(tag.value)
+            if (!checked) return@forEach
+            val value = attrValue(tag.value, "value") ?: "on"
+            found.add(Triple(tag.range.first, name, decodeFieldValue(value)))
+        } else {
+            val value = attrValue(tag.value, "value") ?: ""
+            found.add(Triple(tag.range.first, name, decodeFieldValue(value)))
+        }
+    }
+
+    val selectBlock = Regex(
+        """<select\b[^>]*>(.*?)</select\s*>""",
+        setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL)
+    )
+    selectBlock.findAll(block).forEach { sel ->
+        val openTag = sel.value.substringBefore(">")
+        val name = attrValue(openTag, "name") ?: return@forEach
+        val options = parseOptions(sel.groupValues[1])
+        if (options.isEmpty()) return@forEach
+        val chosen = options.firstOrNull { it.third } ?: options.first()
+        found.add(Triple(sel.range.first, name, chosen.first))
+    }
+
+    val textArea = Regex(
+        """<textarea\b[^>]*>(.*?)</textarea\s*>""",
+        setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL)
+    )
+    textArea.findAll(block).forEach { ta ->
+        val openTag = ta.value.substringBefore(">")
+        val name = attrValue(openTag, "name") ?: return@forEach
+        found.add(Triple(ta.range.first, name, decodeFieldValue(ta.groupValues[1])))
+    }
+
+    val result = LinkedHashMap<String, String>()
+    found.sortedBy { it.first }.forEach { (_, name, value) -> result[name] = value }
+    return result
+}
+
+/** Parses `<option>` elements: Triple(value, label, isSelected). */
+private fun parseOptions(optionsHtml: String): List<Triple<String, String, Boolean>> {
+    val optionTag = Regex(
+        """<option\b([^>]*)>(.*?)</option\s*>|<option\b([^>]*?)/?>""",
+        setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL)
+    )
+    val result = mutableListOf<Triple<String, String, Boolean>>()
+    optionTag.findAll(optionsHtml).forEach { opt ->
+        val attrs = opt.groupValues[1].ifEmpty { opt.groupValues[3] }
+        val labelRaw = opt.groupValues[2]
+        val label = decodeFieldValue(
+            labelRaw.replace(Regex("""<[^>]*>"""), "").trim()
+        )
+        val value = attrValue("<option$attrs>", "value") ?: label
+        val selected = Regex("""\bselected\b""", RegexOption.IGNORE_CASE)
+            .containsMatchIn(attrs)
+        result.add(Triple(decodeFieldValue(value), label, selected))
+    }
+    return result
+}
+
+/**
+ * Returns the real (value -> label) options of one `<select>` inside the
+ * given form, so the UI can offer exactly what the router offers.
+ * Empty list when the select does not exist.
+ */
+internal fun parseSelectOptions(
+    html: String,
+    formName: String,
+    fieldName: String
+): List<Pair<String, String>> {
+    val block = extractFormBlock(html, formName)
+    val selectBlock = Regex(
+        """<select\b[^>]*>(.*?)</select\s*>""",
+        setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL)
+    )
+    for (sel in selectBlock.findAll(block)) {
+        val openTag = sel.value.substringBefore(">")
+        val name = attrValue(openTag, "name") ?: continue
+        if (!name.equals(fieldName, ignoreCase = true)) continue
+        return parseOptions(sel.groupValues[1]).map { it.first to it.second }
+    }
+    return emptyList()
+}
+
+/**
+ * Finds the first field name in [fields] that contains any of [patterns]
+ * (case-insensitive). Lets callers locate e.g. the ESSID, Hide, Key or
+ * TransPower field without hardcoding one exact firmware spelling.
+ */
+internal fun findField(fields: Map<String, String>, vararg patterns: String): String? {
+    return fields.keys.firstOrNull { key ->
+        patterns.any { key.contains(it, ignoreCase = true) }
+    }
+}
+
+/**
+ * Finds every MAC address in a page (colon or dash separated), normalized
+ * to uppercase colon form, de-duplicated, in document order.
+ */
+internal fun parseMacAddresses(html: String): List<String> {
+    val pattern = Regex(
+        """\b(?:[0-9A-Fa-f]{2}:){5}[0-9A-Fa-f]{2}\b|\b(?:[0-9A-Fa-f]{2}-){5}[0-9A-Fa-f]{2}\b"""
+    )
+    val seen = LinkedHashSet<String>()
+    pattern.findAll(html).forEach { m ->
+        seen.add(m.value.replace('-', ':').uppercase())
+    }
+    return seen.toList()
+}
+
 /** Lowercase hex SHA-256 of [input], always encoded as UTF-8. */
 internal fun sha256(input: String): String {
     val bytes = MessageDigest.getInstance("SHA-256").digest(input.toByteArray(Charsets.UTF_8))

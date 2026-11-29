@@ -33,7 +33,7 @@ import com.example.ztemanager.ui.theme.StatusDnd
 import com.example.ztemanager.ui.theme.TextMain
 import com.example.ztemanager.ui.theme.TextMuted
 
-// ======================= Tab 4: Settings =======================
+// ======================= Tab 5: Settings =======================
 @Composable
 fun SettingsTab(
     routerIp: String,

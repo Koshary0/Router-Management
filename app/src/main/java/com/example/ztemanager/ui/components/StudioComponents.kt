@@ -21,6 +21,7 @@ import androidx.compose.material.icons.rounded.Build
 import androidx.compose.material.icons.rounded.Home
 import androidx.compose.material.icons.rounded.Phone
 import androidx.compose.material.icons.rounded.Settings
+import androidx.compose.material.icons.rounded.Wifi
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Icon
@@ -61,6 +62,7 @@ fun FloatingBottomNav(
     val items = listOf(
         Pair("Router", Icons.Rounded.Home),
         Pair("Devices", Icons.Rounded.Phone),
+        Pair("Wi-Fi", Icons.Rounded.Wifi),
         Pair("Terminal", Icons.Rounded.Build),
         Pair("Settings", Icons.Rounded.Settings)
     )

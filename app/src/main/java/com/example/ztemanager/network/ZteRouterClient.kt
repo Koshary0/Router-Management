@@ -5,6 +5,7 @@ import android.content.Context
 import android.net.ConnectivityManager
 import android.net.NetworkCapabilities
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
 import okhttp3.ConnectionSpec
 import okhttp3.Cookie
@@ -81,6 +82,33 @@ data class ConnectedDevice(
 )
 
 /**
+ * Snapshot of the Wi-Fi configuration read from the router's three WLAN
+ * pages (essid, secrity, 11n). Field values come from the fSubmit form
+ * engine, so they reflect exactly what the firmware exposes. The Wi-Fi
+ * password itself is NEVER included here — only whether a password field
+ * exists. In [rawFields] the password field's value is redacted as well.
+ */
+data class WifiSettings(
+    val ssid: String = "",
+    val ssidHidden: Boolean? = null,
+    val securityMode: String? = null,
+    val hasPasswordField: Boolean = false,
+    val txPower: String? = null,
+    val wlanMode: String? = null,
+    val bandWidth: String? = null,
+    val modeOptions: List<Pair<String, String>> = emptyList(),
+    val bandWidthOptions: List<Pair<String, String>> = emptyList(),
+    val txPowerOptions: List<Pair<String, String>> = emptyList(),
+    val rawFields: Map<String, String> = emptyMap()
+)
+
+/** Result of reading the WLAN MAC filter page. */
+data class BlockedMacs(
+    val macs: List<String> = emptyList(),
+    val filterEnabled: Boolean? = null
+)
+
+/**
  * HTTP client for the ZTE ZXHN H108N V2.5 router admin pages.
  *
  * The old firmware only speaks legacy TLS (TLS 1.0 with classic cipher
@@ -101,6 +129,12 @@ class ZteRouterClient(
 
     private var baseUrl: String = "http://192.168.1.1"
     private var targetHost: String = "192.168.1.1"
+
+    // Credentials of the last successful login, kept in memory only so a
+    // dropped session can be restored with ONE automatic re-login.
+    private var lastIp: String? = null
+    private var lastUsername: String? = null
+    private var lastPassword: String? = null
 
     private val bcJsseProvider: BouncyCastleJsseProvider by lazy {
         try {
@@ -292,6 +326,9 @@ class ZteRouterClient(
 
     fun clearSession() {
         cookieStore.clear()
+        lastIp = null
+        lastUsername = null
+        lastPassword = null
         onLog("SESSION CLEARED BY USER", LogType.WARN)
     }
 
@@ -439,6 +476,9 @@ class ZteRouterClient(
                     !responseHtml.contains("Password is wrong", ignoreCase = true)
 
                 if (success) {
+                    lastIp = ip
+                    lastUsername = username
+                    lastPassword = password
                     onLog("AUTH SUCCESS -> SESSION ESTABLISHED", LogType.OK)
                 } else {
                     onLog("AUTH REJECTED -> CHECK CREDENTIALS OR FIRMWARE", LogType.ERR)
@@ -453,7 +493,7 @@ class ZteRouterClient(
     suspend fun getDslStats(): DslStats = withContext(Dispatchers.IO) {
         try {
             onLog("FETCHING -> status_dsl_info_t.gch", LogType.SYS)
-            val html = fetchPage("status_dsl_info_t.gch")
+            val html = fetchWithAutoRelogin("status_dsl_info_t.gch")
             // This firmware does NOT put DSL values in Transfer_meaning:
             // rates are plain "Up/Down kbps" table text and SNR/attenuation
             // are hidden inputs. parseDslStats reads all three sources.
@@ -475,7 +515,7 @@ class ZteRouterClient(
     suspend fun getConnectedDevices(): List<ConnectedDevice> = withContext(Dispatchers.IO) {
         try {
             onLog("SCANNING DHCP -> net_dhcp_dynamic_t.gch", LogType.SYS)
-            val html = fetchPage("net_dhcp_dynamic_t.gch")
+            val html = fetchWithAutoRelogin("net_dhcp_dynamic_t.gch")
             val map = parseTransferMeaning(html)
 
             val indices = map.keys
@@ -505,34 +545,240 @@ class ZteRouterClient(
         }
     }
 
-    suspend fun blockMacAddress(mac: String, alias: String): Boolean = withContext(Dispatchers.IO) {
+    // ================= Wi-Fi settings (read-modify-write) =================
+
+    /**
+     * Reads the Wi-Fi configuration from the three real WLAN pages of this
+     * firmware, in a fixed order: essid, secrity, 11n. All values come from
+     * each page's fSubmit form via the form engine, so they match exactly
+     * what the firmware would submit itself. The Wi-Fi password value is
+     * never read into the result or the logs.
+     */
+    suspend fun getWifiSettings(): WifiSettings = withContext(Dispatchers.IO) {
         try {
-            onLog("BLOCKING MAC ($mac) -> sec_macfilter_t.gch", LogType.ACT)
-            val pageHtml = fetchPage("sec_macfilter_t.gch")
-            val token = extractSessionToken(pageHtml)
-            if (token == null) {
-                onLog("MISSING _SESSION_TOKEN ON MAC FILTER PAGE", LogType.ERR)
-                return@withContext false
+            onLog("READING WI-FI -> net_wlan_essid_t.gch, net_wlan_secrity_t.gch, net_11n_conf_t.gch", LogType.SYS)
+            val essidHtml = fetchWithAutoRelogin(PAGE_ESSID)
+            val secHtml = fetchPage(PAGE_SECRITY)
+            val nHtml = fetchPage(PAGE_11N)
+
+            val essidFields = parseFormFields(essidHtml)
+            val secFields = parseFormFields(secHtml)
+            val nFields = parseFormFields(nHtml)
+
+            val ssidField = findField(essidFields, "ESSID", "SSID")
+            val hideField = findField(essidFields, "ESSIDHideEnable", "Hide")
+            val hideRaw = hideField?.let { essidFields[it] }
+            val hidden = when (hideRaw?.lowercase()) {
+                "1", "true", "on", "yes" -> true
+                "0", "false", "off", "no" -> false
+                else -> null
             }
 
-            val form = FormBody.Builder()
-                .add("IF_ACTION", "new")
-                .add("IF_ERRORSTR", "SUCC")
-                .add("IF_ERRORPARAM", "SUCC")
-                .add("IF_ERRORTYPE", "-1")
-                .add("Enable", "1")
-                .add("Name", alias.take(15).ifBlank { "Blocked" })
-                .add("SrcMacAddr", mac)
-                .add("DstMacAddr", "")
-                .add("_SESSION_TOKEN", token)
-                .build()
+            val passField = findField(secFields, "Key", "Psk", "Passphrase", "Password")
+            val secModeField = findField(secFields, "Security", "AuthMode", "Encrypt", "Wpa")
 
-            val req = Request.Builder()
-                .url("$baseUrl/getpage.gch?pid=1002&nextpage=sec_macfilter_t.gch")
-                .post(form)
-                .build()
+            val modeField = findField(nFields, "Standard", "CardMode", "11nMode", "Mode")
+            val bwField = findField(nFields, "BandWidth")
+            val powerField = findField(nFields, "TxPower", "TransPower", "Power")
 
-            val ok = executePost(req)
+            // Raw fields are for diagnostics only: the password field's
+            // value is redacted before it can reach any log or dump.
+            val raw = LinkedHashMap<String, String>()
+            raw.putAll(essidFields)
+            secFields.forEach { (k, v) -> raw[k] = if (k == passField) "***" else v }
+            raw.putAll(nFields)
+
+            val settings = WifiSettings(
+                ssid = ssidField?.let { essidFields[it] } ?: "",
+                ssidHidden = hidden,
+                securityMode = secModeField?.let { secFields[it] },
+                hasPasswordField = passField != null,
+                txPower = powerField?.let { nFields[it] },
+                wlanMode = modeField?.let { nFields[it] },
+                bandWidth = bwField?.let { nFields[it] },
+                modeOptions = modeField?.let { parseSelectOptions(nHtml, "fSubmit", it) } ?: emptyList(),
+                bandWidthOptions = bwField?.let { parseSelectOptions(nHtml, "fSubmit", it) } ?: emptyList(),
+                txPowerOptions = powerField?.let { parseSelectOptions(nHtml, "fSubmit", it) } ?: emptyList(),
+                rawFields = raw
+            )
+            onLog(
+                "WI-FI READ: SSID=${settings.ssid} HIDDEN=${settings.ssidHidden} " +
+                    "MODE=${settings.wlanMode} BW=${settings.bandWidth} TX=${settings.txPower} " +
+                    "PASS_FIELD=${passField ?: "NONE"}",
+                LogType.OK
+            )
+            settings
+        } catch (e: Exception) {
+            onLog("WI-FI READ FAILED: ${e.message}", LogType.ERR)
+            WifiSettings()
+        }
+    }
+
+    /**
+     * Changes the SSID (and optionally its visibility) with a
+     * read-modify-write of the essid page's fSubmit form: this firmware
+     * POSTs the ENTIRE WLAN object, so every untouched field is sent back
+     * unchanged and only ESSID / ESSIDHideEnable are overridden.
+     */
+    suspend fun updateSsid(newSsid: String, hidden: Boolean?): Boolean = withContext(Dispatchers.IO) {
+        try {
+            val html = fetchWithAutoRelogin(PAGE_ESSID)
+            val fields = LinkedHashMap(parseFormFields(html))
+            val ssidField = findField(fields, "ESSID", "SSID")
+            if (ssidField == null) {
+                onLog("SSID FIELD NOT FOUND ON ESSID PAGE - NOTHING SENT", LogType.ERR)
+                return@withContext false
+            }
+            fields[ssidField] = newSsid
+            if (hidden != null) {
+                val hideField = findField(fields, "ESSIDHideEnable", "Hide")
+                if (hideField != null) {
+                    fields[hideField] = if (hidden) "1" else "0"
+                } else {
+                    onLog("HIDE-SSID FIELD NOT FOUND - SSID ONLY", LogType.WARN)
+                }
+            }
+            // Confirmed from a real V2.5 capture: this page applies with
+            // IF_ACTION=apply.
+            if (fields.containsKey("IF_ACTION")) fields["IF_ACTION"] = "apply"
+            ensureSessionToken(fields, html)
+            onLog("UPDATING SSID (FIELD $ssidField) -> $newSsid", LogType.ACT)
+            val ok = postFormFields(PAGE_ESSID, fields)
+            onLog(if (ok) "SSID UPDATE SENT" else "SSID UPDATE FAILED", if (ok) LogType.OK else LogType.ERR)
+            ok
+        } catch (e: Exception) {
+            onLog("SSID UPDATE ERR: ${e.message}", LogType.ERR)
+            false
+        }
+    }
+
+    /**
+     * Changes the Wi-Fi password with a read-modify-write of the secrity
+     * page's fSubmit form. The exact WPA passphrase field name is not
+     * publicly documented for this firmware, so it is detected with
+     * [findField]; the DETECTED FIELD NAME is logged (never the value) so
+     * it can be verified in the terminal.
+     */
+    suspend fun updateWifiPassword(newPassword: String): Boolean = withContext(Dispatchers.IO) {
+        try {
+            val html = fetchWithAutoRelogin(PAGE_SECRITY)
+            val fields = LinkedHashMap(parseFormFields(html))
+            val passField = findField(fields, "Key", "Psk", "Passphrase", "Password")
+            if (passField == null) {
+                onLog("NO WI-FI PASSWORD FIELD DETECTED ON SECRITY PAGE - NOTHING SENT", LogType.ERR)
+                return@withContext false
+            }
+            onLog("WI-FI PASSWORD FIELD DETECTED: $passField (VALUE NEVER LOGGED)", LogType.ACT)
+            fields[passField] = newPassword
+            if (fields.containsKey("IF_ACTION")) fields["IF_ACTION"] = "apply"
+            ensureSessionToken(fields, html)
+            val ok = postFormFields(PAGE_SECRITY, fields)
+            onLog(if (ok) "WI-FI PASSWORD UPDATE SENT" else "WI-FI PASSWORD UPDATE FAILED", if (ok) LogType.OK else LogType.ERR)
+            ok
+        } catch (e: Exception) {
+            onLog("WI-FI PASSWORD ERR: ${e.message}", LogType.ERR)
+            false
+        }
+    }
+
+    /**
+     * Applies WLAN mode / channel bandwidth / TX power on the 11n page.
+     * Only the provided values are overridden; a value whose field cannot
+     * be detected is skipped with a warning.
+     */
+    suspend fun applyWifiAdvanced(
+        modeValue: String?,
+        bandWidthValue: String?,
+        txPowerValue: String?
+    ): Boolean = withContext(Dispatchers.IO) {
+        try {
+            val html = fetchWithAutoRelogin(PAGE_11N)
+            val fields = LinkedHashMap(parseFormFields(html))
+            var applied = 0
+            if (modeValue != null) {
+                val f = findField(fields, "Standard", "CardMode", "11nMode", "Mode")
+                if (f != null) { fields[f] = modeValue; applied++; onLog("WLAN MODE FIELD $f -> $modeValue", LogType.ACT) }
+                else onLog("WLAN MODE FIELD NOT FOUND - SKIPPED", LogType.WARN)
+            }
+            if (bandWidthValue != null) {
+                val f = findField(fields, "BandWidth")
+                if (f != null) { fields[f] = bandWidthValue; applied++; onLog("BANDWIDTH FIELD $f -> $bandWidthValue", LogType.ACT) }
+                else onLog("BANDWIDTH FIELD NOT FOUND - SKIPPED", LogType.WARN)
+            }
+            if (txPowerValue != null) {
+                val f = findField(fields, "TxPower", "TransPower", "Power")
+                if (f != null) { fields[f] = txPowerValue; applied++; onLog("TX POWER FIELD $f -> $txPowerValue", LogType.ACT) }
+                else onLog("TX POWER FIELD NOT FOUND - SKIPPED", LogType.WARN)
+            }
+            if (applied == 0) {
+                onLog("NO WI-FI ADVANCED FIELD APPLIED - NOTHING SENT", LogType.ERR)
+                return@withContext false
+            }
+            if (fields.containsKey("IF_ACTION")) fields["IF_ACTION"] = "apply"
+            ensureSessionToken(fields, html)
+            val ok = postFormFields(PAGE_11N, fields)
+            onLog(if (ok) "WI-FI ADVANCED SETTINGS SENT" else "WI-FI ADVANCED SETTINGS FAILED", if (ok) LogType.OK else LogType.ERR)
+            ok
+        } catch (e: Exception) {
+            onLog("WI-FI ADVANCED ERR: ${e.message}", LogType.ERR)
+            false
+        }
+    }
+
+    // ================= WLAN MAC filter: block / unblock / kick =================
+
+    /** Reads the current MAC filter rules from the real filter page. */
+    suspend fun getBlockedMacs(): BlockedMacs = withContext(Dispatchers.IO) {
+        try {
+            val html = fetchWithAutoRelogin(PAGE_MAC_FILTER)
+            val fields = parseFormFields(html)
+            val formBlock = extractFormBlock(html, "fSubmit")
+            var macs = parseMacAddresses(formBlock)
+            if (macs.isEmpty()) macs = parseMacAddresses(html)
+            val enableField = findField(fields, "MacFilterEnable") ?: findField(fields, "Enable")
+            val enabled = enableField?.let { fields[it] }?.lowercase()?.let {
+                when (it) { "1", "true", "on", "yes" -> true; "0", "false", "off", "no" -> false; else -> null }
+            }
+            onLog("BLOCKED MACS READ: ${macs.size} RULE(S), FILTER ENABLED=$enabled", LogType.OK)
+            BlockedMacs(macs = macs, filterEnabled = enabled)
+        } catch (e: Exception) {
+            onLog("BLOCKED MACS READ FAILED: ${e.message}", LogType.ERR)
+            BlockedMacs()
+        }
+    }
+
+    /**
+     * Blocks a MAC on the REAL WLAN MAC filter page of this firmware
+     * (net_wlan_MacFilter_t.gch). The previous implementation used
+     * sec_macfilter_t.gch, which does not exist on this firmware and risks
+     * dropping the session, so it was replaced. Fields are taken from the
+     * page's own fSubmit form (read-modify-write).
+     */
+    suspend fun blockMacAddress(mac: String, alias: String): Boolean = withContext(Dispatchers.IO) {
+        try {
+            onLog("BLOCKING MAC ($mac) -> $PAGE_MAC_FILTER", LogType.ACT)
+            val html = fetchWithAutoRelogin(PAGE_MAC_FILTER)
+            val fields = LinkedHashMap(parseFormFields(html))
+
+            val macField = findMacAddressField(fields)
+            if (macField != null) {
+                fields[macField] = mac
+            } else {
+                onLog("NO MAC ADDRESS FIELD FOUND ON MAC FILTER PAGE", LogType.WARN)
+            }
+            val nameField = findField(fields, "Name", "Alias", "Remark")
+            if (nameField != null && fields[nameField].isNullOrBlank()) {
+                fields[nameField] = alias.take(15).ifBlank { "Blocked" }
+            }
+            val enableField = findField(fields, "MacFilterEnable") ?: findField(fields, "Enable")
+            if (enableField != null) fields[enableField] = "1"
+            fields["IF_ACTION"] = "new"
+            ensureSessionToken(fields, html)
+            onLog(
+                "MAC BLOCK FIELDS SENT: MAC_FIELD=${macField ?: "NONE"} ENABLE_FIELD=${enableField ?: "NONE"} IF_ACTION=new",
+                LogType.ACT
+            )
+            val ok = postFormFields(PAGE_MAC_FILTER, fields)
             onLog(
                 if (ok) "MAC RULE SENT SUCCESSFULLY" else "MAC RULE FAILED",
                 if (ok) LogType.OK else LogType.ERR
@@ -542,6 +788,146 @@ class ZteRouterClient(
             onLog("MAC BLOCK ERR: ${e.message}", LogType.ERR)
             false
         }
+    }
+
+    /**
+     * Best-effort removal of one MAC rule. ZTE pages expose per-rule
+     * deletion as IF_ACTION=delete plus an instance/index field, but the
+     * exact field names are not publicly documented for this firmware, so
+     * the index is derived from the rule's position in the page and every
+     * field that is sent is logged explicitly.
+     */
+    suspend fun unblockMac(mac: String): Boolean = withContext(Dispatchers.IO) {
+        try {
+            val html = fetchWithAutoRelogin(PAGE_MAC_FILTER)
+            val target = mac.replace('-', ':').uppercase()
+            val formBlock = extractFormBlock(html, "fSubmit")
+            var macs = parseMacAddresses(formBlock)
+            if (macs.isEmpty()) macs = parseMacAddresses(html)
+            val index = macs.indexOf(target)
+            if (index < 0) {
+                onLog("UNBLOCK: $target NOT FOUND AMONG ${macs.size} RULE(S)", LogType.WARN)
+                return@withContext false
+            }
+            val fields = LinkedHashMap(parseFormFields(html))
+            var controlFound = false
+            if (fields.containsKey("IF_ACTION")) {
+                fields["IF_ACTION"] = "delete"
+                controlFound = true
+            }
+            val idxField = findField(fields, "IF_INSTNUM", "InstNum", "Index")
+            if (idxField != null) {
+                fields[idxField] = index.toString()
+                controlFound = true
+            }
+            // Some firmwares carry one checkbox per rule named after the MAC
+            // or its instance; check the matching one if present.
+            val checkField = fields.keys.firstOrNull {
+                it.contains("check", ignoreCase = true) || it.contains("del", ignoreCase = true)
+            }
+            if (checkField != null) {
+                fields[checkField] = target
+                controlFound = true
+            }
+            ensureSessionToken(fields, html)
+            if (!controlFound) {
+                onLog(
+                    "UNBLOCK: FIRMWARE DID NOT EXPOSE A DELETE CONTROL " +
+                        "(NO IF_ACTION / INSTNUM / CHECK FIELD) - NOTHING SENT",
+                    LogType.WARN
+                )
+                return@withContext false
+            }
+            onLog(
+                "UNBLOCK SENT FOR $target: IF_ACTION=${fields["IF_ACTION"] ?: "-"} " +
+                    "INDEX_FIELD=${idxField ?: "-"} INDEX_VALUE=${idxField?.let { fields[it] } ?: "-"} " +
+                    "CHECK_FIELD=${checkField ?: "-"} RULE_INDEX=$index",
+                LogType.ACT
+            )
+            val ok = postFormFields(PAGE_MAC_FILTER, fields)
+            onLog(if (ok) "UNBLOCK SENT" else "UNBLOCK FAILED", if (ok) LogType.OK else LogType.ERR)
+            ok
+        } catch (e: Exception) {
+            onLog("UNBLOCK ERR: ${e.message}", LogType.ERR)
+            false
+        }
+    }
+
+    /**
+     * Kicks a device off the network WITHOUT permanently blocking it:
+     * this model has no native deauth, so a temporary MAC filter rule is
+     * added, held for 8 seconds, then removed again.
+     */
+    suspend fun kickDevice(mac: String, alias: String): Boolean = withContext(Dispatchers.IO) {
+        onLog("KICKING $mac FOR 8s (TEMPORARY MAC RULE, NOT A PERMANENT BLOCK)", LogType.ACT)
+        val blocked = blockMacAddress(mac, alias)
+        if (!blocked) {
+            onLog("KICK FAILED: COULD NOT ADD TEMPORARY RULE", LogType.ERR)
+            return@withContext false
+        }
+        delay(8000)
+        val removed = unblockMac(mac)
+        onLog(
+            if (removed) "KICK COMPLETE: TEMPORARY RULE REMOVED"
+            else "KICK: TEMP RULE REMOVAL UNCONFIRMED - CHECK THE BLOCKED MACS LIST",
+            if (removed) LogType.OK else LogType.WARN
+        )
+        removed
+    }
+
+    // ================= Router HTML export =================
+
+    /**
+     * Fetches ONLY the known pages of this firmware and concatenates them
+     * with headers, for diagnostics. Password-looking values are redacted.
+     * Quicksetup/PPPoE pages are deliberately never fetched, so ISP
+     * credentials cannot leak into the export.
+     */
+    suspend fun exportRouterHtml(): String = withContext(Dispatchers.IO) {
+        val pages = listOf(
+            "status_dsl_info_t.gch",
+            "net_dhcp_dynamic_t.gch",
+            PAGE_ASSOC,
+            PAGE_ESSID,
+            PAGE_SECRITY,
+            PAGE_11N,
+            PAGE_MAC_FILTER
+        )
+        val sb = StringBuilder()
+        sb.append("ZTE ZXHN H108N V2.5 - ROUTER HTML EXPORT\n")
+        sb.append("Pages: ${pages.size} - password-looking values are redacted as ***\n\n")
+        for (page in pages) {
+            sb.append("===== PAGE: ").append(page).append(" =====\n")
+            try {
+                sb.append(redactSecrets(fetchPage(page)))
+            } catch (e: Exception) {
+                sb.append("[FETCH FAILED: ").append(e.message).append("]")
+            }
+            sb.append("\n\n")
+        }
+        onLog("ROUTER HTML EXPORT PREPARED (${pages.size} PAGES, SECRETS REDACTED)", LogType.OK)
+        sb.toString()
+    }
+
+    /** Redacts values of fields whose name/id mentions pass/key/psk/secret. */
+    private fun redactSecrets(html: String): String {
+        var out = html
+        val nameFirst = Regex(
+            """((?:name|id)\s*=\s*["'][^"']*(?:pass|key|psk|secret)[^"']*["'][^>]*?\bvalue\s*=\s*["'])[^"']*(["'])""",
+            RegexOption.IGNORE_CASE
+        )
+        out = nameFirst.replace(out) { m -> m.groupValues[1] + "***" + m.groupValues[2] }
+        val valueFirst = Regex(
+            """(\bvalue\s*=\s*["'])[^"']*(["'][^>]*?(?:name|id)\s*=\s*["'][^"']*(?:pass|key|psk|secret)[^"']*["'])""",
+            RegexOption.IGNORE_CASE
+        )
+        out = valueFirst.replace(out) { m -> m.groupValues[1] + "***" + m.groupValues[2] }
+        val tmPattern = Regex(
+            """(Transfer_meaning\(\s*['"][^'"]*(?:pass|key|psk|secret)[^'"]*['"]\s*,\s*['"])[^'"]*(['"])""",
+            RegexOption.IGNORE_CASE
+        )
+        out = tmPattern.replace(out) { m -> m.groupValues[1] + "***" + m.groupValues[2] }
+        return out
     }
 
     suspend fun rebootRouter(): Boolean = withContext(Dispatchers.IO) {
@@ -578,6 +964,81 @@ class ZteRouterClient(
             onLog("REBOOT ERR: ${e.message}", LogType.ERR)
             false
         }
+    }
+
+    // ================= Session safety + form plumbing =================
+
+    /** True when a page is actually the login page (dropped session). */
+    private fun isLoginPage(html: String): Boolean =
+        html.contains("Frm_Logintoken") ||
+            html.contains("please login again", ignoreCase = true)
+
+    /** One automatic re-login with the last successful credentials. */
+    private suspend fun tryAutoRelogin(): Boolean {
+        val ip = lastIp
+        val user = lastUsername
+        val pass = lastPassword
+        if (ip == null || user == null || pass == null) {
+            onLog("AUTO RE-LOGIN UNAVAILABLE (NO STORED SESSION CREDENTIALS)", LogType.ERR)
+            return false
+        }
+        return login(ip, user, pass)
+    }
+
+    /**
+     * Fetches a page; if the router dropped the session and returned the
+     * login page instead (HTTP 200 with a login form), performs ONE
+     * automatic re-login and retries the fetch once. Never loops.
+     */
+    private suspend fun fetchWithAutoRelogin(nextPage: String): String {
+        var html = fetchPage(nextPage)
+        if (isLoginPage(html)) {
+            onLog("SESSION DROPPED ON $nextPage - ATTEMPTING ONE AUTO RE-LOGIN", LogType.WARN)
+            if (tryAutoRelogin()) {
+                html = fetchPage(nextPage)
+            } else {
+                onLog("AUTO RE-LOGIN FAILED - RETURNING LOGIN PAGE AS-IS", LogType.ERR)
+            }
+        }
+        return html
+    }
+
+    /** POSTs a full form field set to a .gch page via [executePost]. */
+    private fun postFormFields(nextPage: String, fields: Map<String, String>): Boolean {
+        val builder = FormBody.Builder()
+        fields.forEach { (k, v) -> builder.add(k, v) }
+        val req = Request.Builder()
+            .url("$baseUrl/getpage.gch?pid=1002&nextpage=$nextPage")
+            .post(builder.build())
+            .build()
+        return executePost(req)
+    }
+
+    /**
+     * Makes sure a session token field is present in a form about to be
+     * posted: pages print the token at the bottom, and it may sit outside
+     * the fSubmit block the form engine read.
+     */
+    private fun ensureSessionToken(fields: MutableMap<String, String>, pageHtml: String) {
+        if (fields.keys.any { it.contains("SESSION_TOKEN", ignoreCase = true) }) return
+        val token = extractSessionToken(pageHtml) ?: return
+        fields["_SESSION_TOKEN"] = token
+    }
+
+    /**
+     * Locates the field that carries a rule's MAC address, preferring
+     * *Addr*-style names and ignoring enable/filter/mode switches whose
+     * names also contain "mac".
+     */
+    private fun findMacAddressField(fields: Map<String, String>): String? {
+        val candidates = fields.keys.filter { key ->
+            key.contains("mac", ignoreCase = true) &&
+                !key.contains("enable", ignoreCase = true) &&
+                !key.contains("filter", ignoreCase = true) &&
+                !key.contains("mode", ignoreCase = true)
+        }
+        return candidates.firstOrNull { it.contains("addr", ignoreCase = true) }
+            ?: candidates.firstOrNull()
     }
 
     /**
@@ -625,5 +1086,16 @@ class ZteRouterClient(
             }
             body
         }
+    }
+
+    companion object {
+        // The ONLY WLAN page names verified for this firmware (from the
+        // user's own router dump). Requesting a non-existent page name
+        // drops the router session, so never guess or probe page names.
+        const val PAGE_ESSID = "net_wlan_essid_t.gch"
+        const val PAGE_SECRITY = "net_wlan_secrity_t.gch" // sic: no "u" in the firmware
+        const val PAGE_11N = "net_11n_conf_t.gch"
+        const val PAGE_MAC_FILTER = "net_wlan_MacFilter_t.gch" // capital M, capital F
+        const val PAGE_ASSOC = "net_wlan_assoc_t.gch"
     }
 }

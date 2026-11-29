@@ -41,6 +41,7 @@ import com.example.ztemanager.ui.theme.Accent
 import com.example.ztemanager.ui.theme.BgBase
 import com.example.ztemanager.ui.theme.BorderColor
 import com.example.ztemanager.ui.theme.StatusDnd
+import com.example.ztemanager.ui.theme.StatusIdle
 import com.example.ztemanager.ui.theme.StatusOnline
 import com.example.ztemanager.ui.theme.Surface1
 import com.example.ztemanager.ui.theme.Surface2
@@ -145,7 +146,8 @@ fun DevicesTab(
 fun DeviceActionModal(
     device: ConnectedDevice,
     onDismiss: () -> Unit,
-    onBlock: () -> Unit
+    onBlock: () -> Unit,
+    onKick: () -> Unit
 ) {
     Dialog(onDismissRequest = onDismiss) {
         StudioCard(cornerRadius = 24.dp) {
@@ -193,6 +195,8 @@ fun DeviceActionModal(
                 }
 
                 Spacer(Modifier.height(16.dp))
+                StudioButton(text = "Kick (8s)", bgColor = StatusIdle, onClick = onKick)
+                Spacer(Modifier.height(8.dp))
                 StudioButton(text = "Block MAC Address", bgColor = StatusDnd, onClick = onBlock)
                 Spacer(Modifier.height(8.dp))
                 StudioButton(text = "Close", bgColor = Surface2, onClick = onDismiss)

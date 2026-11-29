@@ -1,113 +1,160 @@
-# ZTE Router Studio — إدارة راوتر ZXHN H108N V2.5
+# ZTE Router Studio — Manage your ZXHN H108N V2.5
 
-تطبيق أندرويد لإدارة راوتر **ZTE ZXHN H108N V2.5** من الهاتف، عبر صفحات الإدارة
-الخاصة بالراوتر نفسه (`getpage.gch`). التطبيق مبني بـ Kotlin و Jetpack Compose.
+An Android app to manage a **ZTE ZXHN H108N V2.5** router from your phone,
+talking directly to the router's own admin pages (`getpage.gch`).
+Built with Kotlin and Jetpack Compose. The UI is entirely in English (LTR).
 
-## ماذا يفعل التطبيق؟
+## What the app does
 
-- **تسجيل الدخول** إلى صفحة الراوتر، مع دعم وضعَي كلمة المرور في الفيرموير:
-  - SHA-256 + Salt (رقم عشوائي) عندما يدعمه الفيرموير.
-  - نموذج ZTE القياسي (كلمة المرور كما هي) في الفيرموير الأقدم.
-- **تبويب الحالة (Router):** إحصائيات خط DSL — سرعة التحميل/الرفع الحالية والقصوى،
-  SNR و Attenuation (تُقرأ من قيم `Transfer_meaning` في صفحة `status_dsl_info_t.gch`)،
-  مع مؤقّت لمدة الجلسة.
-- **تبويب الأجهزة (Devices):** قائمة عملاء DHCP المتصلين (الاسم، IP، MAC، مدة الإيجار)
-  من صفحة `net_dhcp_dynamic_t.gch`.
-- **حظر جهاز بالـ MAC:** إرسال قاعدة MAC Filter من صفحة `sec_macfilter_t.gch`.
-- **تبويب الطرفية (Terminal):** سجل حي بكل طلبات الشبكة ونتائجها (محفوظ بحد أقصى
-  300 سطر)، مع زر لعرض مفاتيح DSL الخام وزر لمسح السجل.
-- **تبويب الإعدادات (Settings):** عنوان البوابة (Gateway IP)، اسم المستخدم، كلمة المرور،
-  الاتصال/قطع الاتصال، و**إعادة تشغيل الراوتر** من صفحة `manager_dev_conf_t.gch`.
+- **Login** to the router admin page, supporting both firmware password modes:
+  - SHA-256 + salt (random number) when the firmware uses it.
+  - The standard ZTE form (password as-is) on older firmware.
+- **Router tab:** DSL line telemetry — current and maximum download/upload
+  rates, SNR and attenuation. On the WE/TEDATA firmware these values are
+  *not* in `Transfer_meaning`: rates are read from the plain `Up/Down kbps`
+  table text of `status_dsl_info_t.gch`, and SNR/attenuation from its
+  hidden inputs (e.g. `Downstream_noise_margin`), divided by 10.
+  Includes a session-duration timer.
+- **Devices tab:** connected DHCP clients (name, IP, MAC, lease time) from
+  `net_dhcp_dynamic_t.gch`. Device names are decoded from the firmware's
+  `\xHH` hex escapes. Tapping a device offers:
+  - **Kick (8s):** drops the device via a temporary MAC filter rule that is
+    removed again after 8 seconds — this model has no native deauth.
+  - **Block MAC Address:** adds a permanent MAC filter rule.
+- **Wi-Fi tab:**
+  - Change the **SSID** and toggle **Hide SSID** (`net_wlan_essid_t.gch`).
+  - Change the **Wi-Fi password** (`net_wlan_secrity_t.gch` — the missing
+    "u" is the firmware's own spelling). The current password is never
+    displayed or logged.
+  - **Wi-Fi Speed Control** (`net_11n_conf_t.gch`): this router exposes no
+    verified per-device rate limit page, so speed is influenced via WLAN
+    mode (`Standard`), channel width (`BandWidth`) and transmit power
+    (`TxPower`), using the router's *own* select options, with
+    Eco / Low / Medium / Max presets.
+  - **Blocked MACs list** with per-rule **Unblock**
+    (`net_wlan_MacFilter_t.gch`).
+- **Terminal tab:** a live log of every network request and result
+  (capped at 300 lines), a button to dump the raw DSL keys, and
+  **Export Router HTML**, which saves the known router pages to
+  `zte_h108n_dump.txt` with password-looking values redacted.
+- **Settings tab:** gateway IP, username, password, connect/disconnect,
+  and **Reboot Router** (`manager_dev_conf_t.gch`).
 
-## الراوتر المدعوم
+### How writes work (read-modify-write)
 
-- ZTE ZXHN H108N V2.5 فقط (صفحات `.gch` وواجهة `Frm_Logintoken`).
-- قد يعمل جزئيًا مع موديلات ZTE مشابهة بنفس الواجهة، لكنه غير مختبَر عليها.
+Every write uses a generic form engine: the app reads the target page's
+`fSubmit` form (router pages also carry `fLogin` and `flogout` forms,
+whose fields are never sent), changes only the intended field, and posts
+the full field set back — exactly the way the firmware's own web UI does.
+Only page names verified on this firmware are ever requested, because
+asking this router for a non-existent page drops the session. If a
+session does drop, the app performs one automatic re-login and retries.
+The router closes POST connections without a TLS `close_notify` alert;
+that specific failure is treated as "command executed" and logged as a
+warning, not an error.
 
-## البناء (Build)
+## Supported router
 
-### GitHub Actions (الأسهل)
+- ZTE ZXHN H108N V2.5 only (`.gch` pages, `Frm_Logintoken` login),
+  verified against the WE/TEDATA firmware.
+- Similar ZTE models with the same interface may partially work, but are
+  untested.
 
-عند كل Push إلى `main`/`master` يقوم workflow في `.github/workflows/build-apk.yml`
-بـ: تشغيل اختبارات الوحدة، تشغيل Lint (تقريري)، بناء `assembleRelease`، رفع الـ APK
-كـ Artifact، ونشره في Releases تحت اسم `latest`.
+Verified page map for this firmware:
 
-> ملحوظة: الـ APK الناتج **غير موقّع** (انظر قسم الأمان). وقّعه بمفتاحك قبل التوزيع.
+| Feature | Page |
+| --- | --- |
+| DSL status | `status_dsl_info_t.gch` |
+| DHCP clients | `net_dhcp_dynamic_t.gch` |
+| WLAN associated clients | `net_wlan_assoc_t.gch` |
+| SSID / hide SSID | `net_wlan_essid_t.gch` |
+| Wi-Fi password / security | `net_wlan_secrity_t.gch` |
+| WLAN mode / bandwidth / TX power | `net_11n_conf_t.gch` |
+| WLAN MAC filter | `net_wlan_MacFilter_t.gch` |
+| Reboot | `manager_dev_conf_t.gch` |
 
-### Android Studio
+## Building
 
-1. افتح المشروع في Android Studio (Ladybug أو أحدث) — سيولّد الـ Gradle Wrapper
-   تلقائيًا ويزامن المشروع.
-2. أو من الطرفية بعد توليد الـ Wrapper مرة واحدة:
+### GitHub Actions (easiest)
+
+Every push to `main`/`master` runs the workflow in
+`.github/workflows/build-apk.yml`: unit tests, lint (report-only), a
+release build, an uploaded APK artifact, and publishing to Releases
+under the `latest` tag.
+
+### Local build
+
+1. Open the project in Android Studio (Ladybug or newer) — it generates
+   the Gradle Wrapper and syncs the project automatically.
+2. Or, from a terminal, generate the wrapper once and build:
+
    ```bash
-   gradle wrapper        # مرة واحدة فقط، لتوليد gradlew و gradle-wrapper.jar
-   ./gradlew testDebugUnitTest
+   gradle wrapper        # one time only, generates gradlew + gradle-wrapper.jar
    ./gradlew assembleRelease
    ```
 
-المشروع يحتوي `gradle/wrapper/gradle-wrapper.properties` (Gradle 8.9) لكن ملف
-`gradle-wrapper.jar` والسكربتات تُولّد بأمر `gradle wrapper` أو بفتح المشروع في
-Android Studio، ولا تُكتب يدويًا.
+The repo ships `gradle/wrapper/gradle-wrapper.properties` (Gradle 8.9);
+the `gradle-wrapper.jar` and scripts are generated artifacts and are
+never written by hand.
 
-### المتطلبات
+### Requirements
 
 - JDK 17
-- Android SDK — compileSdk/targetSdk 35، minSdk 24
-- AGP 8.7.3، Kotlin 2.0.21، Compose BOM 2024.12.01
+- Android SDK — compileSdk/targetSdk 35, minSdk 24
+- AGP 8.7.3, Kotlin 2.0.21, Compose BOM 2024.12.01
 
-## ملاحظات الأمان (مهم)
+## Security notes (important)
 
-- **TLS قديم عن قصد:** فيرموير هذا الراوتر لا يتكلم إلا TLS 1.0 بـ Cipher Suites
-  كلاسيكية، لذلك يستخدم التطبيق BouncyCastle JSSE مع Socket Factory مخصص، ويعطّل
-  قيد `jdk.tls.disabledAlgorithms` داخل عملية التطبيق. هذا يضعف سياسة TLS على
-  مستوى العملية كلها، وهو مقبول هنا فقط لأن التطبيق لا يتصل إلا براوتر المستخدم
-  على شبكته المحلية. **لا تعيد استخدام هذا الكود للاتصال بأي خادم على الإنترنت.**
-  شهادة الراوتر ذاتية التوقيع، لذا يستخدم العميل Trust Manager خاصًا بالراوتر فقط.
-- **كلمة المرور محفوظة مشفّرة:** تُخزّن بيانات الاتصال في
-  `EncryptedSharedPreferences` (مفتاح AES-256 في Android Keystore) عبر كلاس
-  `data/RouterPreferences.kt`، مع خيار "تذكّر كلمة المرور" — عند إيقافه لا تُحفظ
-  كلمة المرور على الجهاز إطلاقًا. الإصدارات القديمة كانت تحفظها بنص صريح؛ يتم
-  ترحيل القيم القديمة تلقائيًا وحذف النسخة الصريحة عند أول تشغيل.
-- **بناء Release غير موقّع افتراضيًا:** سابقًا كان يُوقّع بمفتاح Debug — تمت إزالة
-  ذلك. للتوقيع بمفتاحك، أنشئ Keystore خارج المستودع ومرّر بياناته من متغيرات
-  بيئة/خصائص Gradle كما هو موضّح في تعليق `app/build.gradle.kts`. لا ترفع أي
-  Keystore أو كلمات مرور إلى Git.
-- **Cleartext مقيّد:** حركة HTTP الصريحة مسموحة فقط لقائمة عناوين بوابات خاصة
-  شائعة في `network_security_config.xml` (أندرويد لا يدعم CIDR في هذا الملف، لذا
-  العناوين مذكورة صراحة). و `allowBackup=false` في الـ Manifest.
-- الاتصال بالراوتر يُربط بشبكة Wi-Fi عند توفرها (Wi-Fi binding) حتى لا تُوجّه
-  الطلبات عبر بيانات الهاتف.
+- **Legacy TLS, on purpose:** this router's firmware only speaks TLS 1.0
+  with classic cipher suites, so the app uses the BouncyCastle JSSE
+  provider with a custom socket factory, and clears the
+  `jdk.tls.disabledAlgorithms` restriction inside the app process. That
+  weakens TLS policy process-wide and is only acceptable because the app
+  talks exclusively to the user's own router on the local network.
+  **Never reuse this code to talk to any internet server.** The router's
+  certificate is self-signed, so the client uses a dedicated trust
+  manager scoped to the router only.
+- **Password stored encrypted:** connection details are kept in
+  `EncryptedSharedPreferences` (AES-256 key in the Android Keystore) via
+  `data/RouterPreferences.kt`, with a "remember password" option — when
+  it is off, the password is never persisted. Values stored in plain text
+  by older versions are migrated and wiped on first launch.
+- **The Wi-Fi password is never logged** and is redacted in HTML exports.
+- **Release signing:** pass your own keystore through the `RELEASE_*`
+  environment variables (see the comments in `app/build.gradle.kts`) for
+  public distribution; without them the build falls back to the debug key
+  so the direct APK from Releases stays installable for sideloading.
+  Never commit a keystore or its passwords to git.
+- **Cleartext is restricted** to a list of common private gateway
+  addresses in `network_security_config.xml` (Android does not support
+  CIDR in that file, so addresses are listed explicitly), and
+  `allowBackup=false` is set in the manifest.
+- Router traffic is bound to the Wi-Fi network when one is available, so
+  requests are not routed over mobile data.
 
-## بنية المشروع
+## Project structure
 
-```
+```text
 app/src/main/java/com/example/ztemanager/
-├── MainActivity.kt            # نقطة دخول رفيعة فقط (Activity + setContent)
+├── MainActivity.kt            # thin entry point only (Activity + setContent)
 ├── data/
-│   └── RouterPreferences.kt   # حفظ الإعدادات (مشفر) + ترحيل البيانات القديمة
+│   └── RouterPreferences.kt   # encrypted settings storage + legacy migration
 ├── network/
-│   ├── ZteRouterClient.kt     # عميل HTTP: تسجيل دخول، DSL، DHCP، حظر MAC، إعادة تشغيل
-│   └── RouterParsers.kt       # دوال نقية قابلة للاختبار: parsing، SHA-256، normalizeHost
+│   ├── ZteRouterClient.kt     # HTTP client: login, DSL, DHCP, Wi-Fi RMW,
+│   │                          # MAC filter, kick, reboot, HTML export
+│   └── RouterParsers.kt       # pure, unit-tested helpers: form engine,
+│                              # DSL parsing, SHA-256, normalizeHost
 └── ui/
-    ├── RouterStudioApp.kt     # الجذر: التبويبات + شريط التنقل + الحوارات
-    ├── RouterViewModel.kt     # كل الحالة والمنطق (سجل الطرفية بحد 300 سطر)
+    ├── RouterStudioApp.kt     # root: tabs + bottom nav + dialogs + export picker
+    ├── RouterViewModel.kt     # all state and actions (terminal capped at 300 lines)
     ├── components/
     │   └── StudioComponents.kt
     ├── tabs/
-    │   ├── StatusTab.kt
-    │   ├── DevicesTab.kt      # + DeviceActionModal
-    │   ├── TerminalTab.kt
-    │   └── SettingsTab.kt
-    └── theme/Theme.kt         # لوحة الألوان (لم تتغير)
-app/src/test/                  # اختبارات وحدة لـ RouterParsers
+    │   ├── StatusTab.kt       # Router / DSL telemetry
+    │   ├── DevicesTab.kt      # DHCP clients + device actions (kick / block)
+    │   ├── WifiTab.kt         # SSID, password, speed control, blocked MACs
+    │   ├── TerminalTab.kt     # log, dump keys, export
+    │   └── SettingsTab.kt     # connection form, reboot
+    └── theme/Theme.kt         # color palette
+app/src/test/                  # unit tests for RouterParsers
 ```
-
-## English summary
-
-Android app (Kotlin + Jetpack Compose) to manage a **ZTE ZXHN H108N V2.5** router:
-login (SHA-256+salt or plain ZTE form), DSL telemetry, DHCP client list, MAC
-blocking, reboot, and a live terminal log. The router's legacy firmware requires
-**TLS 1.0 via BouncyCastle** — kept intentionally for LAN-only use. Passwords are
-stored with EncryptedSharedPreferences; release builds are unsigned by default.
-Build with Android Studio or GitHub Actions (`./gradlew assembleRelease` after a
-one-time `gradle wrapper`).

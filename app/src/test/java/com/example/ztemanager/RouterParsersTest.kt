@@ -8,6 +8,10 @@ import com.example.ztemanager.network.sha256
 import com.example.ztemanager.network.decodeZteEscapes
 import com.example.ztemanager.network.parseDslStats
 import com.example.ztemanager.network.parseHiddenInputs
+import com.example.ztemanager.network.findField
+import com.example.ztemanager.network.parseFormFields
+import com.example.ztemanager.network.parseMacAddresses
+import com.example.ztemanager.network.parseSelectOptions
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
@@ -232,5 +236,141 @@ class DslFirmwareParsingTest {
     fun hiddenInputsParseRegardlessOfAttributeOrder() {
         val map = parseHiddenInputs("""<input value="42" type="hidden" name="Answer">""")
         org.junit.Assert.assertEquals("42", map["Answer"])
+    }
+}
+
+class FormEngineTest {
+
+    // A miniature router page with all three forms, modelled on the real
+    // firmware layout: only fSubmit fields may ever be collected.
+    private val page = """
+        <html><body>
+        <form name="fLogin" method="post">
+          <input type="text" name="Username" value="admin">
+          <input type="password" name="Password" value="should-not-leak">
+          <input type="hidden" name="Frm_Logintoken" value="12345">
+        </form>
+        <form name="flogout" method="post">
+          <input type="hidden" name="logout" value="1">
+        </form>
+        <form name="fSubmit" method="post">
+          <input type="hidden" name="IF_ACTION" value="apply">
+          <input type="hidden" name="_SESSION_TOKEN" value="tok-abc">
+          <input type="text" name="ESSID" value="AAH">
+          <input type="hidden" name="ESSIDHideEnable" value="0">
+          <input type="checkbox" name="Enable" value="1" checked>
+          <input type="checkbox" name="VapIsolationEnable" value="1">
+          <input type="radio" name="Priority" value="0">
+          <input type="radio" name="Priority" value="1" checked>
+          <input type="submit" name="Submit" value="Apply">
+          <select name="Standard">
+            <option value="b">802.11b</option>
+            <option value="g">802.11g</option>
+            <option value="bgn" selected>802.11b/g/n</option>
+          </select>
+          <select name="BandWidth">
+            <option value="20Mhz">20 MHz</option>
+            <option value="40Mhz">40 MHz</option>
+          </select>
+          <textarea name="Remark">Tom &amp; Jerry&#39;s &quot;router&quot;</textarea>
+        </form>
+        </body></html>
+    """.trimIndent()
+
+    @org.junit.Test
+    fun fSubmitIsolationExcludesLoginAndLogoutForms() {
+        val fields = parseFormFields(page)
+        org.junit.Assert.assertFalse(fields.containsKey("Username"))
+        org.junit.Assert.assertFalse(fields.containsKey("Password"))
+        org.junit.Assert.assertFalse(fields.containsKey("Frm_Logintoken"))
+        org.junit.Assert.assertFalse(fields.containsKey("logout"))
+        org.junit.Assert.assertTrue(fields.containsKey("ESSID"))
+    }
+
+    @org.junit.Test
+    fun formFieldsCollectInputsInDocumentOrder() {
+        val fields = parseFormFields(page)
+        org.junit.Assert.assertEquals("apply", fields["IF_ACTION"])
+        org.junit.Assert.assertEquals("tok-abc", fields["_SESSION_TOKEN"])
+        org.junit.Assert.assertEquals("AAH", fields["ESSID"])
+        org.junit.Assert.assertEquals("0", fields["ESSIDHideEnable"])
+        org.junit.Assert.assertEquals(
+            listOf("IF_ACTION", "_SESSION_TOKEN", "ESSID", "ESSIDHideEnable",
+                "Enable", "Priority", "Standard", "BandWidth", "Remark"),
+            fields.keys.toList()
+        )
+    }
+
+    @org.junit.Test
+    fun uncheckedCheckboxAndRadioAreExcluded() {
+        val fields = parseFormFields(page)
+        org.junit.Assert.assertEquals("1", fields["Enable"])
+        org.junit.Assert.assertFalse(fields.containsKey("VapIsolationEnable"))
+        org.junit.Assert.assertEquals("1", fields["Priority"])
+        org.junit.Assert.assertFalse(fields.containsKey("Submit"))
+    }
+
+    @org.junit.Test
+    fun checkedCheckboxWithoutValueDefaultsToOn() {
+        val fields = parseFormFields(
+            """<form name="fSubmit"><input type="checkbox" name="Flag" checked></form>"""
+        )
+        org.junit.Assert.assertEquals("on", fields["Flag"])
+    }
+
+    @org.junit.Test
+    fun selectUsesSelectedOptionElseFirst() {
+        val fields = parseFormFields(page)
+        org.junit.Assert.assertEquals("bgn", fields["Standard"])
+        org.junit.Assert.assertEquals("20Mhz", fields["BandWidth"])
+    }
+
+    @org.junit.Test
+    fun textareaAndEntitiesAreDecoded() {
+        val fields = parseFormFields(page)
+        org.junit.Assert.assertEquals("Tom & Jerry's \"router\"", fields["Remark"])
+    }
+
+    @org.junit.Test
+    fun hexEscapesInValuesAreDecoded() {
+        val fields = parseFormFields(
+            """<form name="fSubmit"><input type="text" name="ESSID" value="My\x2dWiFi"></form>"""
+        )
+        org.junit.Assert.assertEquals("My-WiFi", fields["ESSID"])
+    }
+
+    @org.junit.Test
+    fun missingNamedFormFallsBackToWholePage() {
+        val fields = parseFormFields(
+            """<input type="hidden" name="Only" value="1">""", formName = "fSubmit"
+        )
+        org.junit.Assert.assertEquals("1", fields["Only"])
+    }
+
+    @org.junit.Test
+    fun selectOptionsReturnValueLabelPairs() {
+        val options = parseSelectOptions(page, "fSubmit", "Standard")
+        org.junit.Assert.assertEquals(
+            listOf("b" to "802.11b", "g" to "802.11g", "bgn" to "802.11b/g/n"),
+            options
+        )
+        org.junit.Assert.assertTrue(parseSelectOptions(page, "fSubmit", "NoSuchField").isEmpty())
+    }
+
+    @org.junit.Test
+    fun findFieldMatchesCaseInsensitivelyByPatternOrderOfKeys() {
+        val fields = parseFormFields(page)
+        org.junit.Assert.assertEquals("ESSID", findField(fields, "ESSID", "SSID"))
+        org.junit.Assert.assertEquals("ESSIDHideEnable", findField(fields, "ESSIDHideEnable", "Hide"))
+        org.junit.Assert.assertEquals("Standard", findField(fields, "Standard", "CardMode", "Mode"))
+        org.junit.Assert.assertNull(findField(fields, "TxPower"))
+    }
+
+    @org.junit.Test
+    fun macAddressesAreNormalizedAndDeduplicated() {
+        val macs = parseMacAddresses(
+            "rule1 aa:bb:cc:dd:ee:ff rule2 AA-BB-CC-DD-EE-FF other 00:11:22:33:44:55 bad zz:11:22:33:44:55"
+        )
+        org.junit.Assert.assertEquals(listOf("AA:BB:CC:DD:EE:FF", "00:11:22:33:44:55"), macs)
     }
 }

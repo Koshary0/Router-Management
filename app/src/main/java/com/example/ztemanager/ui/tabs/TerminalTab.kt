@@ -35,12 +35,13 @@ import com.example.ztemanager.ui.theme.TermWarn
 import com.example.ztemanager.ui.theme.TerminalBg
 import com.example.ztemanager.ui.theme.TerminalBorder
 
-// ======================= Tab 3: Terminal =======================
+// ======================= Tab 4: Terminal =======================
 @Composable
 fun TerminalTab(
     logs: List<TerminalEntry>,
     onClear: () -> Unit,
-    onDumpKeys: () -> Unit
+    onDumpKeys: () -> Unit,
+    onExport: () -> Unit
 ) {
     val listState = rememberLazyListState()
 
@@ -68,6 +69,12 @@ fun TerminalTab(
                 onClick = onClear
             )
         }
+
+        StudioButton(
+            text = "Export Router HTML",
+            bgColor = Surface2,
+            onClick = onExport
+        )
 
         Box(
             modifier = Modifier

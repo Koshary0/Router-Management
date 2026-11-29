@@ -5,7 +5,7 @@ import androidx.compose.material3.darkColorScheme
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.graphics.Color
 
-// الألوان الأساسية مطابقة لمتغيرات CSS في التصميم المرفق
+// Core colors, matching the CSS variables of the reference design
 val BgBase = Color(0xFF090A0F)
 val Surface1 = Color(0xFF13151F)
 val Surface2 = Color(0xFF1E2130)
@@ -15,13 +15,13 @@ val TextMain = Color(0xFFF2F3F5)
 val TextMuted = Color(0xFF949BA4)
 val BorderColor = Color(0x14FFFFFF) // rgba(255,255,255,0.08)
 
-// ألوان الحالات
+// Status colors
 val StatusOnline = Color(0xFF23A559)
 val StatusIdle = Color(0xFFF0B232)
 val StatusDnd = Color(0xFFF23F43)
 val StatusOffline = Color(0xFF80848E)
 
-// ألوان الطرفية (Terminal)
+// Terminal colors
 val TerminalBg = Color(0xFF050505)
 val TerminalBorder = Color(0xFF1A1A1A)
 val TermTime = Color(0xFF5C6370)
