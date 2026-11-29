@@ -118,6 +118,12 @@ class ZteRouterClient(
             // not needed for this (we use a dedicated trust manager for the
             // router's self-signed cert), so those restrictions stay in place.
             Security.setProperty("jdk.tls.disabledAlgorithms", "")
+            // The router's web server drops POST connections without a TLS
+            // close_notify alert. Ask every JSSE engine that honours these
+            // properties not to require it (executePost also tolerates the
+            // exception, as a belt-and-braces measure).
+            System.setProperty("com.sun.net.ssl.requireCloseNotify", "false")
+            System.setProperty("org.bouncycastle.jsse.requireCloseNotify", "false")
         } catch (_: Exception) {
         }
         BouncyCastleJsseProvider(BouncyCastleProvider())
@@ -448,22 +454,18 @@ class ZteRouterClient(
         try {
             onLog("FETCHING -> status_dsl_info_t.gch", LogType.SYS)
             val html = fetchPage("status_dsl_info_t.gch")
-            val map = parseTransferMeaning(html)
-            onLog("PARSED ${map.size} DSL TELEMETRY KEYS", LogType.OK)
-
-            DslStats(
-                status = map["LinkStatus"] ?: map["ModulationType"] ?: "Connected",
-                downRateKbps = map["DownstreamCurrRate"] ?: "--",
-                upRateKbps = map["UpstreamCurrRate"] ?: "--",
-                maxDownKbps = map["DownstreamMaxRate"] ?: "--",
-                maxUpKbps = map["UpstreamMaxRate"] ?: "--",
-                downSnrDb = formatTenths(map["DownstreamNoiseMargin"]),
-                upSnrDb = formatTenths(map["UpstreamNoiseMargin"]),
-                downAttnDb = formatTenths(map["DownstreamAttenuation"]),
-                upAttnDb = formatTenths(map["UpstreamAttenuation"]),
-                uptime = map["UpTime"] ?: "--",
-                rawMap = map
+            // This firmware does NOT put DSL values in Transfer_meaning:
+            // rates are plain "Up/Down kbps" table text and SNR/attenuation
+            // are hidden inputs. parseDslStats reads all three sources.
+            val stats = parseDslStats(html)
+            onLog("PARSED ${stats.rawMap.size} DSL KEYS", LogType.OK)
+            onLog(
+                "DSL DOWN=${stats.downRateKbps} UP=${stats.upRateKbps} " +
+                    "SNR D/U=${stats.downSnrDb}/${stats.upSnrDb} " +
+                    "ATTN D/U=${stats.downAttnDb}/${stats.upAttnDb}",
+                LogType.OK
             )
+            stats
         } catch (e: Exception) {
             onLog("DSL FETCH FAILED: ${e.message}", LogType.ERR)
             DslStats()
@@ -484,11 +486,12 @@ class ZteRouterClient(
                 .sorted()
 
             val devices = indices.mapNotNull { idx ->
-                val mac = map["MACAddr$idx"].orEmpty()
+                val mac = decodeZteEscapes(map["MACAddr$idx"].orEmpty())
                 val ip = map["IPAddr$idx"].orEmpty()
                 if (mac.isBlank() && ip.isBlank()) return@mapNotNull null
                 ConnectedDevice(
-                    hostName = map["HostName$idx"]?.ifBlank { "Unnamed Device" } ?: "Unnamed Device",
+                    hostName = decodeZteEscapes(map["HostName$idx"].orEmpty())
+                        .ifBlank { "Unnamed Device" },
                     ipAddress = ip.ifBlank { "--" },
                     macAddress = mac.ifBlank { "--" },
                     leaseTime = map["ExpiredTime$idx"]?.let { "${it}s" } ?: "--"
@@ -529,10 +532,7 @@ class ZteRouterClient(
                 .post(form)
                 .build()
 
-            val ok = client.newCall(req).execute().use { resp ->
-                onLog("MAC FILTER POST -> HTTP ${resp.code}", LogType.ACT)
-                resp.isSuccessful
-            }
+            val ok = executePost(req)
             onLog(
                 if (ok) "MAC RULE SENT SUCCESSFULLY" else "MAC RULE FAILED",
                 if (ok) LogType.OK else LogType.ERR
@@ -568,10 +568,7 @@ class ZteRouterClient(
                 .post(form)
                 .build()
 
-            val ok = client.newCall(req).execute().use { resp ->
-                onLog("REBOOT POST -> HTTP ${resp.code}", LogType.ACT)
-                resp.isSuccessful
-            }
+            val ok = executePost(req)
             onLog(
                 if (ok) "REBOOT COMMAND TRANSMITTED" else "REBOOT REJECTED",
                 if (ok) LogType.OK else LogType.ERR
@@ -580,6 +577,32 @@ class ZteRouterClient(
         } catch (e: Exception) {
             onLog("REBOOT ERR: ${e.message}", LogType.ERR)
             false
+        }
+    }
+
+    /**
+     * POSTs a command to the router. This firmware closes the TLS
+     * connection right after executing a POST without sending the
+     * close_notify alert, which makes BouncyCastle throw even though the
+     * command WAS executed (this was the "SPEED ERR / BLOCK ERR" failure).
+     * That specific failure is therefore treated as success, with a warning.
+     */
+    private fun executePost(req: Request): Boolean {
+        return try {
+            client.newCall(req).execute().use { resp ->
+                onLog("POST ${req.url.encodedPath} -> HTTP ${resp.code}", LogType.ACT)
+                resp.isSuccessful || resp.code in 300..399
+            }
+        } catch (e: Exception) {
+            val msg = e.message ?: ""
+            if (msg.contains("close_notify", ignoreCase = true) ||
+                msg.contains("close notify", ignoreCase = true)
+            ) {
+                onLog("ROUTER CLOSED WITHOUT close_notify - COMMAND ASSUMED EXECUTED", LogType.WARN)
+                true
+            } else {
+                throw e
+            }
         }
     }
 

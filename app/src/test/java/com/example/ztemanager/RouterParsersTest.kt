@@ -5,6 +5,9 @@ import com.example.ztemanager.network.formatTenths
 import com.example.ztemanager.network.normalizeHost
 import com.example.ztemanager.network.parseTransferMeaning
 import com.example.ztemanager.network.sha256
+import com.example.ztemanager.network.decodeZteEscapes
+import com.example.ztemanager.network.parseDslStats
+import com.example.ztemanager.network.parseHiddenInputs
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
@@ -179,5 +182,55 @@ class RouterParsersTest {
         assertNull(normalizeHost("192.168.1.1:abc"))
         assertNull(normalizeHost("192.168.1.1:0"))
         assertNull(normalizeHost("192.168.1.1:99999"))
+    }
+}
+
+class DslFirmwareParsingTest {
+    // Sample modelled on the real H108N V2.5 (WE) status_dsl_info_t.gch page
+    // from the user's router dump: rates as "Up/Down kbps" table text,
+    // SNR/attenuation ONLY in hidden inputs, nothing in Transfer_meaning.
+    private val firmwareHtml = """
+        <html><body>
+        <table>
+          <tr><td>DSL Current Rate (Up/Down)</td><td>2016/18431 kbps</td></tr>
+          <tr><td>DSL Max Rate (Up/Down)</td><td>2204/22672 kbps</td></tr>
+        </table>
+        <form name="fSubmit">
+          <input type="hidden" name="Upstream_noise_margin" value="105">
+          <input type="hidden" name="Downstream_noise_margin" value="62">
+          <input type="hidden" name="Upstream_attenuation" value="159">
+          <input type="hidden" name="Downstream_attenuation" value="155">
+        </form>
+        </body></html>
+    """.trimIndent()
+
+    @org.junit.Test
+    fun dslRatesComeFromTablePairsUpFirst() {
+        val stats = parseDslStats(firmwareHtml)
+        org.junit.Assert.assertEquals("18431", stats.downRateKbps)
+        org.junit.Assert.assertEquals("2016", stats.upRateKbps)
+        org.junit.Assert.assertEquals("22672", stats.maxDownKbps)
+        org.junit.Assert.assertEquals("2204", stats.maxUpKbps)
+    }
+
+    @org.junit.Test
+    fun dslSnrAndAttenuationComeFromHiddenInputs() {
+        val stats = parseDslStats(firmwareHtml)
+        org.junit.Assert.assertEquals("6.2 dB", stats.downSnrDb)
+        org.junit.Assert.assertEquals("10.5 dB", stats.upSnrDb)
+        org.junit.Assert.assertEquals("15.5 dB", stats.downAttnDb)
+        org.junit.Assert.assertEquals("15.9 dB", stats.upAttnDb)
+    }
+
+    @org.junit.Test
+    fun zteHexEscapesAreDecoded() {
+        org.junit.Assert.assertEquals("My-Phone: 5G", decodeZteEscapes("""My\x2dPhone\x3a\x205G"""))
+        org.junit.Assert.assertEquals("plain", decodeZteEscapes("plain"))
+    }
+
+    @org.junit.Test
+    fun hiddenInputsParseRegardlessOfAttributeOrder() {
+        val map = parseHiddenInputs("""<input value="42" type="hidden" name="Answer">""")
+        org.junit.Assert.assertEquals("42", map["Answer"])
     }
 }
