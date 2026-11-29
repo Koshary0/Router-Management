@@ -12,8 +12,15 @@ android {
         applicationId = "com.example.ztemanager"
         minSdk = 24
         targetSdk = 35
-        versionCode = 5
-        versionName = "1.4.0"
+        versionCode = 6
+        versionName = "1.5.0"
+    }
+
+    testOptions {
+        // JVM unit tests run against a mockable android.jar; default
+        // return values keep Android stub methods (e.g. on Context) from
+        // throwing, which the MockRouterIntegrationTest relies on.
+        unitTests.isReturnDefaultValues = true
     }
 
     signingConfigs {

@@ -138,11 +138,44 @@ internal fun parseRatePairs(html: String): List<Pair<String, String>> {
 }
 
 /**
+ * Extracts label -> value rows from this firmware's status tables.
+ *
+ * The DSL status page renders its facts as table rows of the form
+ * `<td class="tdleft">LABEL</td><td ...>VALUE</td>` (the value cell may
+ * carry arbitrary attributes, and whitespace may sit between the cells).
+ * Inner tags are stripped from both sides, `&nbsp;` is removed, HTML
+ * entities are decoded, and both sides are trimmed. Labels keep their
+ * exact spelling, e.g. "Link Status", "Modulation Type",
+ * "CRC Errors (Up/Down)", "Actual Rate (Up/Down)".
+ */
+internal fun parseTableRows(html: String): Map<String, String> {
+    val result = LinkedHashMap<String, String>()
+    val rowPattern = Regex(
+        """<td\b[^>]*\bclass\s*=\s*["'][^"']*\btdleft\b[^"']*["'][^>]*>(.*?)</td>\s*<td\b[^>]*>(.*?)</td>""",
+        setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL)
+    )
+    val tagPattern = Regex("""<[^>]*>""")
+    fun clean(raw: String): String = decodeHtmlEntities(
+        raw.replace(tagPattern, "")
+            .replace(Regex("""&nbsp;""", RegexOption.IGNORE_CASE), "")
+    ).trim()
+    rowPattern.findAll(html).forEach { match ->
+        val label = clean(match.groupValues[1])
+        val value = clean(match.groupValues[2])
+        if (label.isNotEmpty()) {
+            result[label] = value
+        }
+    }
+    return result
+}
+
+/**
  * Builds [DslStats] from a status_dsl_info_t.gch page using every source
  * this firmware family is known to use, in reliability order:
  * 1. Transfer_meaning keys (other ZTE firmwares)
  * 2. Hidden inputs (noise margin / attenuation on H108N V2.5 WE firmware)
  * 3. Plain "Up/Down kbps" table pairs (rates on H108N V2.5 WE firmware)
+ * 4. Labelled status-table rows (link status / modulation / CRC errors)
  */
 internal fun parseDslStats(html: String): DslStats {
     val tm = parseTransferMeaning(html).mapValues { decodeZteEscapes(it.value) }
@@ -155,9 +188,10 @@ internal fun parseDslStats(html: String): DslStats {
     val current = pairs.getOrNull(0)
     val maximum = pairs.getOrNull(1)
 
-    val raw = tm + hidden
+    val rows = parseTableRows(html)
+    val raw = tm + hidden + rows
     return DslStats(
-        status = tm["LinkStatus"] ?: tm["ModulationType"] ?: "Connected",
+        status = rows["Link Status"] ?: tm["LinkStatus"] ?: "Connected",
         downRateKbps = tm["DownstreamCurrRate"] ?: current?.second ?: "--",
         upRateKbps = tm["UpstreamCurrRate"] ?: current?.first ?: "--",
         maxDownKbps = tm["DownstreamMaxRate"] ?: maximum?.second ?: "--",
@@ -175,6 +209,8 @@ internal fun parseDslStats(html: String): DslStats {
             tm["UpstreamAttenuation"] ?: hiddenVal("Upstream_attenuation", "UpstreamAttenuation")
         ),
         uptime = tm["UpTime"] ?: hiddenVal("UpTime") ?: "--",
+        modulation = rows["Modulation Type"] ?: tm["ModulationType"] ?: "--",
+        crcErrors = rows["CRC Errors (Up/Down)"] ?: "--",
         rawMap = raw
     )
 }

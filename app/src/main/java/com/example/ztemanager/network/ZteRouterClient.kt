@@ -71,6 +71,10 @@ data class DslStats(
     val downAttnDb: String = "--",
     val upAttnDb: String = "--",
     val uptime: String = "--",
+    /** DSL modulation from the status table (e.g. "ADSL_2plus"). */
+    val modulation: String = "--",
+    /** CRC errors exactly as printed by the router, "up/down" (e.g. "3/81"). */
+    val crcErrors: String = "--",
     val rawMap: Map<String, String> = emptyMap()
 )
 
@@ -131,7 +135,9 @@ data class BlockedMacs(
  * on the local network.
  */
 class ZteRouterClient(
-    private val context: Context,
+    // Nullable so JVM unit tests can construct the client with a null
+    // context (no Android framework); on device a real Context is passed.
+    private val context: Context?,
     private val onLog: (String, LogType) -> Unit
 ) {
     // OkHttp's CookieJar callbacks can arrive on several connection threads
@@ -320,12 +326,14 @@ class ZteRouterClient(
             })
 
         try {
-            val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
-            val wifiNetwork = cm.allNetworks.firstOrNull { net ->
-                cm.getNetworkCapabilities(net)?.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) == true
-            }
-            if (wifiNetwork != null) {
-                builder.socketFactory(wifiNetwork.socketFactory)
+            context?.let { ctx ->
+                val cm = ctx.getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
+                val wifiNetwork = cm.allNetworks.firstOrNull { net ->
+                    cm.getNetworkCapabilities(net)?.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) == true
+                }
+                if (wifiNetwork != null) {
+                    builder.socketFactory(wifiNetwork.socketFactory)
+                }
             }
         } catch (_: Exception) {
         }
@@ -1057,7 +1065,7 @@ class ZteRouterClient(
         for (page in pages) {
             sb.append("===== PAGE: ").append(page).append(" =====\n")
             try {
-                sb.append(redactSecrets(fetchPage(page)))
+                sb.append(redactSecrets(fetchWithAutoRelogin(page)))
             } catch (e: Exception) {
                 sb.append("[FETCH FAILED: ").append(e.message).append("]")
             }
@@ -1085,6 +1093,11 @@ class ZteRouterClient(
             RegexOption.IGNORE_CASE
         )
         out = tmPattern.replace(out) { m -> m.groupValues[1] + "***" + m.groupValues[2] }
+        val sessionVar = Regex(
+            """(session_token\s*=\s*["'])[^"']*(["'])""",
+            RegexOption.IGNORE_CASE
+        )
+        out = sessionVar.replace(out) { m -> m.groupValues[1] + "***" + m.groupValues[2] }
         return out
     }
 

@@ -7,6 +7,7 @@ import com.example.ztemanager.network.parseTransferMeaning
 import com.example.ztemanager.network.sha256
 import com.example.ztemanager.network.decodeZteEscapes
 import com.example.ztemanager.network.parseDslStats
+import com.example.ztemanager.network.parseTableRows
 import com.example.ztemanager.network.parseHiddenInputs
 import com.example.ztemanager.network.findField
 import com.example.ztemanager.network.parseFormFields
@@ -236,6 +237,51 @@ class DslFirmwareParsingTest {
     fun hiddenInputsParseRegardlessOfAttributeOrder() {
         val map = parseHiddenInputs("""<input value="42" type="hidden" name="Answer">""")
         org.junit.Assert.assertEquals("42", map["Answer"])
+    }
+
+    // Second sample modelled on the real page's labelled status rows:
+    // <td class="tdleft">LABEL</td><td class="tdright">VALUE</td>, with
+    // SNR/attenuation still only in hidden inputs.
+    private val tableRowHtml = """
+        <html><body>
+        <table>
+          <tr><td class="tdleft">Link Status</td><td class="tdright">Connected</td></tr>
+          <tr><td class="tdleft">Modulation Type</td><td class="tdright">ADSL_2plus</td></tr>
+          <tr><td class="tdleft">Actual Rate (Up/Down)</td><td class="tdright">2016/18431 kbps</td></tr>
+          <tr><td class="tdleft">Attainable Rate (Up/Down)</td><td class="tdright">2204/21840 kbps</td></tr>
+          <tr><td class="tdleft">CRC Errors (Up/Down)</td><td class="tdright">3/81</td></tr>
+        </table>
+        <form name="fSubmit">
+          <input type="hidden" name="Upstream_noise_margin" value="105">
+          <input type="hidden" name="Downstream_noise_margin" value="62">
+          <input type="hidden" name="Upstream_attenuation" value="159">
+          <input type="hidden" name="Downstream_attenuation" value="155">
+        </form>
+        </body></html>
+    """.trimIndent()
+
+    @org.junit.Test
+    fun tableRowsParseLabelsAndValues() {
+        val rows = parseTableRows(tableRowHtml)
+        org.junit.Assert.assertEquals("Connected", rows["Link Status"])
+        org.junit.Assert.assertEquals("ADSL_2plus", rows["Modulation Type"])
+        org.junit.Assert.assertEquals("2016/18431 kbps", rows["Actual Rate (Up/Down)"])
+        org.junit.Assert.assertEquals("2204/21840 kbps", rows["Attainable Rate (Up/Down)"])
+        org.junit.Assert.assertEquals("3/81", rows["CRC Errors (Up/Down)"])
+    }
+
+    @org.junit.Test
+    fun dslLabelledRowsGiveStatusModulationAndCrc() {
+        val stats = parseDslStats(tableRowHtml)
+        org.junit.Assert.assertEquals("Connected", stats.status)
+        org.junit.Assert.assertEquals("ADSL_2plus", stats.modulation)
+        org.junit.Assert.assertEquals("3/81", stats.crcErrors)
+        org.junit.Assert.assertEquals("18431", stats.downRateKbps)
+        org.junit.Assert.assertEquals("2016", stats.upRateKbps)
+        org.junit.Assert.assertEquals("21840", stats.maxDownKbps)
+        org.junit.Assert.assertEquals("2204", stats.maxUpKbps)
+        org.junit.Assert.assertEquals("6.2 dB", stats.downSnrDb)
+        org.junit.Assert.assertEquals("10.5 dB", stats.upSnrDb)
     }
 }
 

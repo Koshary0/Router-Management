@@ -175,6 +175,17 @@ fun StatusTab(
                     StatCell("MAX DOWN RATE", "${stats.maxDownKbps} Kbps", TextMain, Modifier.weight(1f))
                     StatCell("DOWN ATTENUATION", stats.downAttnDb, TextMuted, Modifier.weight(1f))
                 }
+                if (stats.modulation != "--" || stats.crcErrors != "--") {
+                    Spacer(Modifier.height(10.dp))
+                    Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                        if (stats.modulation != "--") {
+                            StatCell("MODULATION", stats.modulation, TextMain, Modifier.weight(1f))
+                        }
+                        if (stats.crcErrors != "--") {
+                            StatCell("CRC ERRORS (UP/DOWN)", stats.crcErrors, StatusIdle, Modifier.weight(1f))
+                        }
+                    }
+                }
 
                 Spacer(Modifier.height(16.dp))
                 StudioButton(text = "Refresh Telemetry", bgColor = Accent, onClick = onRefresh)

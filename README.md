@@ -133,6 +133,27 @@ never written by hand.
 - Android SDK — compileSdk/targetSdk 35, minSdk 24
 - AGP 8.7.3, Kotlin 2.0.21, Compose BOM 2024.12.01
 
+## Testing
+
+Two layers of JVM tests live in `app/src/test/` and run in CI on every
+push (`testDebugUnitTest`):
+
+- **Unit tests** for the pure parsing helpers in `RouterParsers.kt`:
+  the Transfer_meaning object model (last value wins), the generic form
+  engine, DSL parsing from table pairs / hidden inputs / labelled
+  status rows, static select options, and host normalization.
+- **`MockRouterIntegrationTest`** — an end-to-end test that runs the
+  *real* `ZteRouterClient` (constructed with a null `Context`) against
+  an in-process mock of the H108N V2.5 firmware served by the JDK's
+  `HttpServer` on 127.0.0.1. The mock reproduces the firmware protocol
+  faithfully (login token + session cookie, Transfer_meaning object
+  pages, `IF_ACTION` apply/new/delete semantics, one-shot session
+  expiry), and the test drives a full scenario through it: login, DSL
+  stats, DHCP devices, Wi-Fi read/apply, SSID and password changes,
+  block / kick / unblock, automatic re-login after a dropped session,
+  and a redacted HTML export. This catches protocol regressions
+  without needing the physical router.
+
 ## Security notes (important)
 
 - **Legacy TLS, on purpose:** this router's firmware only speaks TLS 1.0
