@@ -577,6 +577,14 @@ class MockRouterIntegrationTest {
             assertEquals("Ban", blocked1.aclPolicy)
             assertTrue(blocked1.macs.contains("AA:BB:CC:DD:EE:FF"))
 
+            // Blocking the same MAC again is a verified no-op (still
+            // exactly one rule), and kicking a permanently blocked
+            // device is refused so the permanent block survives.
+            assertTrue(client.blockMacAddress("AA:BB:CC:DD:EE:FF"))
+            assertEquals(1, client.getBlockedMacs().macs.size)
+            assertFalse(client.kickDevice("AA:BB:CC:DD:EE:FF"))
+            assertTrue(client.getBlockedMacs().macs.contains("AA:BB:CC:DD:EE:FF"))
+
             // Kick adds a temporary rule and removes it again; the
             // permanent rule from the block step must survive.
             assertTrue(client.kickDevice("11:22:33:44:55:66"))

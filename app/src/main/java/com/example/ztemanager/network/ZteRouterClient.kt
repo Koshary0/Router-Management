@@ -938,6 +938,11 @@ class ZteRouterClient(
             var html = fetchWithAutoRelogin(PAGE_MAC_FILTER, useCache = true)
             var fields = parseObjectFields(html)
 
+            if (target in macRulesFromHtml(html)) {
+                onLog("BLOCK: $target IS ALREADY BLOCKED - NOTHING TO DO", LogType.OK)
+                return@withContext true
+            }
+
             if (fields["ACLPolicy"] != "Ban") {
                 onLog("ACL POLICY IS ${fields["ACLPolicy"] ?: "?"} - SETTING IT TO Ban FIRST", LogType.WARN)
                 fields["ACLPolicy"] = "Ban"
@@ -1019,6 +1024,14 @@ class ZteRouterClient(
     suspend fun kickDevice(mac: String): Boolean = withContext(Dispatchers.IO) {
         val target = mac.replace('-', ':').uppercase()
         onLog("KICKING $target FOR 5s (TEMPORARY MAC RULE, NOT A PERMANENT BLOCK)", LogType.ACT)
+        // Safety: a kick ends by DELETING the rule. If the device is
+        // already permanently blocked, kicking would silently lift that
+        // block — refuse and say so instead.
+        val before = getBlockedMacs()
+        if (target in before.macs) {
+            onLog("KICK REFUSED: $target IS ALREADY PERMANENTLY BLOCKED - KICK WOULD REMOVE THAT BLOCK", LogType.ERR)
+            return@withContext false
+        }
         val blocked = blockMacAddress(target)
         if (!blocked) {
             onLog("KICK FAILED: TEMPORARY RULE WAS NOT VERIFIED - ABORTING", LogType.ERR)
