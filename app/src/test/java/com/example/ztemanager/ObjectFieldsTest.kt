@@ -244,5 +244,14 @@ class ObjectFieldsTest {
             expandChannelOptions("")
         )
         assertEquals(listOf("Auto", "6"), expandChannelOptions("6"))
+        // Malformed ranges with overflowing digits must fall back, not throw.
+        assertEquals(
+            listOf("Auto", "1", "2", "3", "4", "5", "6", "7", "8", "9", "10", "11", "12", "13"),
+            expandChannelOptions("99999999999999999999-99999999999999999999")
+        )
+        assertEquals(
+            listOf("Auto", "1", "2", "3", "4", "5", "6", "7", "8", "9", "10", "11", "12", "13"),
+            expandChannelOptions("99999999999999999999")
+        )
     }
 }

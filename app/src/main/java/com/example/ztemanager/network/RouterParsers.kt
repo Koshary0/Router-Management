@@ -518,12 +518,13 @@ internal fun parseStaticSelectOptions(html: String, selectIdOrName: String): Lis
 internal fun expandChannelOptions(channelsInUse: String): List<String> {
     val range = Regex("""(\d+)\s*-\s*(\d+)""").find(channelsInUse)
     val channels: List<Int> = if (range != null) {
-        val from = range.groupValues[1].toInt()
-        val to = range.groupValues[2].toInt()
-        if (from in 1..14 && to in from..14) (from..to).toList() else emptyList()
+        // toIntOrNull: a malformed range with huge digits must not throw.
+        val from = range.groupValues[1].toIntOrNull()
+        val to = range.groupValues[2].toIntOrNull()
+        if (from != null && to != null && from in 1..14 && to in from..14) (from..to).toList() else emptyList()
     } else {
         Regex("""\d+""").findAll(channelsInUse)
-            .map { it.value.toInt() }
+            .mapNotNull { it.value.toIntOrNull() }
             .filter { it in 1..14 }
             .distinct()
             .toList()
