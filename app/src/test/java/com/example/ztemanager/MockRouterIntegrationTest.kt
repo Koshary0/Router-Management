@@ -1,8 +1,6 @@
 package com.example.ztemanager
 
 import com.example.ztemanager.network.ZteRouterClient
-import com.sun.net.httpserver.HttpExchange
-import com.sun.net.httpserver.HttpServer
 import kotlinx.coroutines.runBlocking
 import org.junit.After
 import org.junit.Assert.assertEquals
@@ -10,16 +8,23 @@ import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
+import java.io.BufferedInputStream
+import java.io.BufferedOutputStream
+import java.io.ByteArrayOutputStream
+import java.io.InputStream
 import java.net.InetSocketAddress
+import java.net.ServerSocket
+import java.net.Socket
 import java.net.URLDecoder
+import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
 
 /**
  * Integration test: runs the REAL [ZteRouterClient] (constructed with a
  * null Context, so no Android framework is needed) against an in-process
- * mock of the ZXHN H108N V2.5 firmware served by the JDK's HttpServer on
- * 127.0.0.1 with an ephemeral port.
+ * mock of the ZXHN H108N V2.5 firmware served over a raw
+ * [java.net.ServerSocket] on 127.0.0.1 with an ephemeral port.
  *
  * The mock mirrors the real firmware protocol exactly:
  * - GET / returns a login page whose script sets Frm_Logintoken to "7"
@@ -52,7 +57,13 @@ class MockRouterIntegrationTest {
     @Volatile
     private var sessionValid = false
 
-    private lateinit var server: HttpServer
+    private lateinit var serverSocket: ServerSocket
+    private lateinit var executor: ExecutorService
+    private lateinit var acceptThread: Thread
+
+    @Volatile
+    private var accepting = false
+
     private lateinit var client: ZteRouterClient
     private var port: Int = 0
 
@@ -75,86 +86,196 @@ class MockRouterIntegrationTest {
         sessionValid = false
         expireNextGet.set(false)
 
-        server = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
-        server.createContext("/") { exchange -> handleExchange(exchange) }
-        server.executor = Executors.newCachedThreadPool()
-        server.start()
-        port = server.address.port
+        serverSocket = ServerSocket()
+        serverSocket.bind(InetSocketAddress("127.0.0.1", 0))
+        port = serverSocket.localPort
+        executor = Executors.newCachedThreadPool()
+        accepting = true
+        acceptThread = Thread {
+            while (accepting) {
+                try {
+                    val socket = serverSocket.accept()
+                    executor.execute { handleConnection(socket) }
+                } catch (e: Exception) {
+                    // Socket closed during tearDown: stop accepting.
+                    if (!accepting) break
+                }
+            }
+        }
+        acceptThread.isDaemon = true
+        acceptThread.start()
 
         client = ZteRouterClient(null) { _, _ -> }
     }
 
     @After
     fun tearDown() {
-        server.stop(0)
+        accepting = false
+        try {
+            serverSocket.close()
+        } catch (_: Exception) {
+        }
+        executor.shutdownNow()
     }
 
-    // ---------------- HTTP plumbing ----------------
+    // ---------------- HTTP plumbing (raw ServerSocket) ----------------
 
-    private fun handleExchange(exchange: HttpExchange) {
+    /**
+     * Handles one connection: reads the request line and headers, answers
+     * an Expect: 100-continue if present, reads exactly Content-Length
+     * body bytes, routes to the same firmware logic as before, and
+     * replies with Connection: close.
+     */
+    private fun handleConnection(socket: Socket) {
         try {
-            val path = exchange.requestURI.path ?: "/"
-            val query = parseParams(exchange.requestURI.rawQuery)
-            val requestBody = exchange.requestBody.readBytes().toString(Charsets.UTF_8)
-            val isGet = exchange.requestMethod.equals("GET", ignoreCase = true)
-            val isPost = exchange.requestMethod.equals("POST", ignoreCase = true)
+            socket.use { sock ->
+                val input = BufferedInputStream(sock.getInputStream())
+                val output = BufferedOutputStream(sock.getOutputStream())
 
-            var setCookie: String? = null
-            val response: String = when {
-                path == "/" && isGet -> loginPage
-                path == "/" && isPost -> {
-                    val form = parseParams(requestBody)
-                    if (form["Username"] == "admin" &&
-                        form["Password"] == "admin123" &&
-                        form["Frm_Logintoken"] == "7"
-                    ) {
-                        sessionValid = true
-                        setCookie = "SID=ok; Path=/"
-                        LOGIN_OK_PAGE
-                    } else {
-                        loginPage
+                val requestLine = readHeaderLine(input) ?: return
+                val parts = requestLine.split(' ')
+                if (parts.size < 2) return
+                val method = parts[0]
+                val target = parts[1]
+
+                var contentLength = 0
+                var cookieHeader: String? = null
+                var expectContinue = false
+                while (true) {
+                    val line = readHeaderLine(input) ?: break
+                    if (line.isEmpty()) break
+                    val colon = line.indexOf(':')
+                    if (colon <= 0) continue
+                    val name = line.substring(0, colon).trim()
+                    val value = line.substring(colon + 1).trim()
+                    when {
+                        name.equals("Content-Length", ignoreCase = true) ->
+                            contentLength = value.toIntOrNull() ?: 0
+                        name.equals("Cookie", ignoreCase = true) ->
+                            cookieHeader = value
+                        name.equals("Expect", ignoreCase = true) &&
+                            value.equals("100-continue", ignoreCase = true) ->
+                            expectContinue = true
                     }
                 }
-                path == "/getpage.gch" && isGet -> {
-                    // One-shot session expiry, consumed by the next GET.
-                    if (expireNextGet.getAndSet(false)) {
-                        sessionValid = false
-                    }
-                    if (isAuthed(exchange)) renderPage(query["nextpage"] ?: "") else loginPage
+
+                if (expectContinue) {
+                    output.write("HTTP/1.1 100 Continue\r\n\r\n".toByteArray(Charsets.US_ASCII))
+                    output.flush()
                 }
-                path == "/getpage.gch" && isPost -> {
-                    if (isAuthed(exchange)) {
-                        val page = query["nextpage"] ?: ""
-                        applyPost(page, parseParams(requestBody))
-                        renderPage(page)
-                    } else {
-                        loginPage
-                    }
+
+                val bodyBytes = if (contentLength > 0) {
+                    readExactly(input, contentLength)
+                } else {
+                    ByteArray(0)
                 }
-                else -> loginPage
+                val requestBody = bodyBytes.toString(Charsets.UTF_8)
+
+                val qIdx = target.indexOf('?')
+                val path = if (qIdx >= 0) target.substring(0, qIdx) else target
+                val rawQuery = if (qIdx >= 0) target.substring(qIdx + 1) else null
+                val query = parseParams(rawQuery)
+                val isGet = method.equals("GET", ignoreCase = true)
+                val isPost = method.equals("POST", ignoreCase = true)
+
+                var setCookie: String? = null
+                val response: String = when {
+                    path == "/" && isGet -> loginPage
+                    path == "/" && isPost -> {
+                        val form = parseParams(requestBody)
+                        if (form["Username"] == "admin" &&
+                            form["Password"] == "admin123" &&
+                            form["Frm_Logintoken"] == "7"
+                        ) {
+                            sessionValid = true
+                            setCookie = "SID=ok; Path=/"
+                            LOGIN_OK_PAGE
+                        } else {
+                            loginPage
+                        }
+                    }
+                    path == "/getpage.gch" && isGet -> {
+                        // One-shot session expiry, consumed by the next GET.
+                        if (expireNextGet.getAndSet(false)) {
+                            sessionValid = false
+                        }
+                        if (isAuthed(cookieHeader)) renderPage(query["nextpage"] ?: "") else loginPage
+                    }
+                    path == "/getpage.gch" && isPost -> {
+                        if (isAuthed(cookieHeader)) {
+                            val page = query["nextpage"] ?: ""
+                            applyPost(page, parseParams(requestBody))
+                            renderPage(page)
+                        } else {
+                            loginPage
+                        }
+                    }
+                    else -> loginPage
+                }
+
+                writeResponse(output, response, setCookie)
             }
-
-            val bytes = response.toByteArray(Charsets.UTF_8)
-            setCookie?.let { exchange.responseHeaders.add("Set-Cookie", it) }
-            exchange.responseHeaders.set("Content-Type", "text/html")
-            exchange.sendResponseHeaders(200, bytes.size.toLong())
-            exchange.responseBody.use { out -> out.write(bytes) }
         } catch (e: Exception) {
-            // Never let a handler failure hang the client mid-test.
-            try {
-                val bytes = loginPage.toByteArray(Charsets.UTF_8)
-                exchange.sendResponseHeaders(200, bytes.size.toLong())
-                exchange.responseBody.use { out -> out.write(bytes) }
-            } catch (_: Exception) {
-            }
-        } finally {
-            exchange.close()
+            // Never let a handler failure hang the client mid-test: the
+            // socket is closed by `use`, which unblocks the client.
         }
     }
 
-    private fun isAuthed(exchange: HttpExchange): Boolean {
+    /** Writes a minimal HTTP/1.1 200 response with Connection: close. */
+    private fun writeResponse(output: BufferedOutputStream, body: String, setCookie: String?) {
+        val bytes = body.toByteArray(Charsets.UTF_8)
+        val head = StringBuilder()
+        head.append("HTTP/1.1 200 OK\r\n")
+        head.append("Content-Type: text/html\r\n")
+        head.append("Content-Length: ").append(bytes.size).append("\r\n")
+        if (setCookie != null) {
+            head.append("Set-Cookie: ").append(setCookie).append("\r\n")
+        }
+        head.append("Connection: close\r\n")
+        head.append("\r\n")
+        output.write(head.toString().toByteArray(Charsets.US_ASCII))
+        output.write(bytes)
+        output.flush()
+    }
+
+    /**
+     * Reads one CRLF-terminated header line byte-by-byte from [input], so
+     * the body bytes that follow are never consumed. Returns null on EOF
+     * before any byte, and the line without its trailing CRLF otherwise.
+     */
+    private fun readHeaderLine(input: InputStream): String? {
+        val buffer = ByteArrayOutputStream()
+        var prev = -1
+        while (true) {
+            val b = input.read()
+            if (b == -1) {
+                return if (buffer.size() == 0) null else buffer.toString("UTF-8")
+            }
+            if (prev == '\r'.code && b == '\n'.code) {
+                val bytes = buffer.toByteArray()
+                val len = if (bytes.isNotEmpty()) bytes.size - 1 else 0
+                return String(bytes, 0, len, Charsets.UTF_8)
+            }
+            buffer.write(b)
+            prev = b
+        }
+    }
+
+    /** Reads exactly [count] bytes (fewer only if the stream ends early). */
+    private fun readExactly(input: InputStream, count: Int): ByteArray {
+        val out = ByteArray(count)
+        var read = 0
+        while (read < count) {
+            val n = input.read(out, read, count - read)
+            if (n == -1) break
+            read += n
+        }
+        return if (read == count) out else out.copyOf(read)
+    }
+
+    private fun isAuthed(cookieHeader: String?): Boolean {
         if (!sessionValid) return false
-        val cookie = exchange.requestHeaders.getFirst("Cookie") ?: return false
+        val cookie = cookieHeader ?: return false
         return cookie.contains("SID=ok")
     }
 
@@ -363,18 +484,23 @@ class MockRouterIntegrationTest {
         "<html><body><script language=javascript>" +
             "Transfer_meaning('TotalAssociations','1');</script></body></html>"
 
-    // ---------------- End-to-end scenario ----------------
+    // ---------------- End-to-end scenarios ----------------
+
+    private fun ip(): String = "127.0.0.1:$port"
+
+    /** Logs the shared client in with the mock's admin credentials. */
+    private suspend fun loginOk() {
+        assertTrue(client.login(ip(), "admin", "admin123"))
+    }
 
     @Test
-    fun clientAgainstMockFirmware() {
+    fun loginAndDslAndDevices() {
         runBlocking {
-            val ip = "127.0.0.1:$port"
+            // Login: a wrong password is rejected, the right one works.
+            assertFalse(client.login(ip(), "admin", "wrongpass"))
+            loginOk()
 
-            // 1. Login: a wrong password is rejected, the right one works.
-            assertFalse(client.login(ip, "admin", "wrongpass"))
-            assertTrue(client.login(ip, "admin", "admin123"))
-
-            // 2. DSL stats: rates from the table pairs, SNR/attenuation
+            // DSL stats: rates from the table pairs, SNR/attenuation
             // from hidden inputs, status/modulation/CRC from the rows.
             val dsl = client.getDslStats()
             assertEquals("18431", dsl.downRateKbps)
@@ -386,14 +512,21 @@ class MockRouterIntegrationTest {
             assertEquals("ADSL_2plus", dsl.modulation)
             assertEquals("3/81", dsl.crcErrors)
 
-            // 3. DHCP devices, with the firmware's \xHH escapes decoded.
+            // DHCP devices, with the firmware's \xHH escapes decoded.
             val devices = client.getConnectedDevices()
             assertEquals(1, devices.size)
             assertEquals("Pixel", devices[0].hostName)
             assertEquals("192.168.1.5", devices[0].ipAddress)
             assertEquals("AA:BB:CC:DD:EE:01", devices[0].macAddress)
+        }
+    }
 
-            // 4. Wi-Fi settings from the Transfer_meaning object model,
+    @Test
+    fun wifiReadAndApplyAndSsidAndPassword() {
+        runBlocking {
+            loginOk()
+
+            // Wi-Fi settings from the Transfer_meaning object model,
             // option lists from the static Frm_* selects.
             val wifi = client.getWifiSettings()
             assertEquals("AAH", wifi.ssid)
@@ -406,7 +539,7 @@ class MockRouterIntegrationTest {
             assertEquals("11", wifi.channel)
             assertTrue(wifi.passwordFieldPresent)
 
-            // 5. Advanced Wi-Fi apply (the "Max" preset values), verified
+            // Advanced Wi-Fi apply (the "Max" preset values), verified
             // by reading the settings back.
             assertTrue(client.applyWifiAdvanced("b,g,n", "40Mhz", "100%", "11"))
             val wifiAfter = client.getWifiSettings()
@@ -414,19 +547,26 @@ class MockRouterIntegrationTest {
             assertEquals("40Mhz", wifiAfter.bandWidth)
             assertEquals("1", wifiAfter.mode11n)
 
-            // 6. SSID change + unhide.
+            // SSID change + unhide.
             assertTrue(client.updateSsid("TestNet", false))
             val wifiRenamed = client.getWifiSettings()
             assertEquals("TestNet", wifiRenamed.ssid)
             assertFalse(wifiRenamed.ssidHidden)
 
-            // 7. Wi-Fi password change lands in the router state
+            // Wi-Fi password change lands in the router state
             // (KeyPassphrase, with PreSharedKey synced by the client).
             assertTrue(client.updateWifiPassword("newpass456"))
             assertEquals("newpass456", state["KeyPassphrase"])
             assertEquals("newpass456", state["PreSharedKey"])
+        }
+    }
 
-            // 8. MAC filter starts empty + Disabled; blocking switches
+    @Test
+    fun macFilterBlockKickUnblock() {
+        runBlocking {
+            loginOk()
+
+            // MAC filter starts empty + Disabled; blocking switches
             // the ACL policy to Ban first, then adds the rule.
             val blocked0 = client.getBlockedMacs()
             assertTrue(blocked0.macs.isEmpty())
@@ -437,19 +577,32 @@ class MockRouterIntegrationTest {
             assertEquals("Ban", blocked1.aclPolicy)
             assertTrue(blocked1.macs.contains("AA:BB:CC:DD:EE:FF"))
 
-            // 9. Kick adds a temporary rule and removes it again; the
-            // permanent rule from step 8 must survive.
+            // Kick adds a temporary rule and removes it again; the
+            // permanent rule from the block step must survive.
             assertTrue(client.kickDevice("11:22:33:44:55:66"))
             val afterKick = client.getBlockedMacs()
             assertFalse(afterKick.macs.contains("11:22:33:44:55:66"))
             assertTrue(afterKick.macs.contains("AA:BB:CC:DD:EE:FF"))
 
-            // 10. Unblock removes the rule; unknown MACs report false.
+            // Unblock removes the rule; unknown MACs report false.
             assertTrue(client.unblockMac("AA:BB:CC:DD:EE:FF"))
             assertTrue(client.getBlockedMacs().macs.isEmpty())
             assertFalse(client.unblockMac("22:33:44:55:66:77"))
+        }
+    }
 
-            // 11. Dropped session: the next fetch hits the expired
+    @Test
+    fun sessionExpiryAutoReloginAndExport() {
+        runBlocking {
+            loginOk()
+
+            // Set a new Wi-Fi password (the export must never contain
+            // it) and block a MAC so the ACL policy becomes Ban.
+            assertTrue(client.updateWifiPassword("newpass456"))
+            assertTrue(client.blockMacAddress("AA:BB:CC:DD:EE:FF"))
+            assertEquals("Ban", state["ACLPolicy"])
+
+            // Dropped session: the next fetch hits the expired
             // session, the client re-logs in once automatically, and
             // reads keep working.
             expireNextGet.set(true)
@@ -457,7 +610,7 @@ class MockRouterIntegrationTest {
             assertEquals("18431", dslAfterExpiry.downRateKbps)
             assertEquals("Ban", client.getBlockedMacs().aclPolicy)
 
-            // 12. The HTML export contains the fetched pages but never
+            // The HTML export contains the fetched pages but never
             // the Wi-Fi password (current or previous).
             val export = client.exportRouterHtml()
             assertTrue(export.contains("status_dsl_info_t"))
