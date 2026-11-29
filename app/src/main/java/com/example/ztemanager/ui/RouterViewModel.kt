@@ -70,7 +70,7 @@ class RouterViewModel(application: Application) : AndroidViewModel(application) 
         private set
     var blockedMacs by mutableStateOf<List<String>>(emptyList())
         private set
-    var macFilterEnabled by mutableStateOf<Boolean?>(null)
+    var macFilterPolicy by mutableStateOf("Unknown")
         private set
     var wifiSsidInput by mutableStateOf("")
     var wifiHideSsid by mutableStateOf(false)
@@ -78,6 +78,7 @@ class RouterViewModel(application: Application) : AndroidViewModel(application) 
     var selectedMode by mutableStateOf<String?>(null)
     var selectedBandWidth by mutableStateOf<String?>(null)
     var selectedTxPower by mutableStateOf<String?>(null)
+    var selectedChannel by mutableStateOf<String?>(null)
 
     // ---- Export state (text waiting to be written to a user-picked file) ----
     var pendingExportText by mutableStateOf<String?>(null)
@@ -177,7 +178,7 @@ class RouterViewModel(application: Application) : AndroidViewModel(application) 
         dslStats = DslStats()
         wifiSettings = null
         blockedMacs = emptyList()
-        macFilterEnabled = null
+        macFilterPolicy = "Unknown"
         wifiNewPassword = ""
     }
 
@@ -187,13 +188,14 @@ class RouterViewModel(application: Application) : AndroidViewModel(application) 
         val settings = routerClient.getWifiSettings()
         wifiSettings = settings
         wifiSsidInput = settings.ssid
-        wifiHideSsid = settings.ssidHidden ?: false
-        selectedMode = settings.wlanMode
+        wifiHideSsid = settings.ssidHidden
+        selectedMode = settings.standard
         selectedBandWidth = settings.bandWidth
         selectedTxPower = settings.txPower
+        selectedChannel = settings.channel
         val blocked = routerClient.getBlockedMacs()
         blockedMacs = blocked.macs
-        macFilterEnabled = blocked.filterEnabled
+        macFilterPolicy = blocked.aclPolicy
     }
 
     fun refreshWifi() {
@@ -211,7 +213,7 @@ class RouterViewModel(application: Application) : AndroidViewModel(application) 
             loaderMessage = "Reading MAC filter rules..."
             val blocked = routerClient.getBlockedMacs()
             blockedMacs = blocked.macs
-            macFilterEnabled = blocked.filterEnabled
+            macFilterPolicy = blocked.aclPolicy
             isLoading = false
         }
     }
@@ -250,31 +252,53 @@ class RouterViewModel(application: Application) : AndroidViewModel(application) 
         viewModelScope.launch {
             isLoading = true
             loaderMessage = "Applying Wi-Fi speed settings..."
-            val ok = routerClient.applyWifiAdvanced(selectedMode, selectedBandWidth, selectedTxPower)
+            val ok = routerClient.applyWifiAdvanced(
+                selectedMode, selectedBandWidth, selectedTxPower, selectedChannel
+            )
             if (ok) reloadWifi()
             isLoading = false
         }
     }
 
     /**
-     * Speed presets map onto the router's REAL option lists:
-     * 0 = Eco (lowest everything), 1 = Low, 2 = Medium, 3 = Max (highest).
+     * Speed presets map onto the router's REAL option values (the static
+     * select options read from the 11n page). Presets never touch the
+     * channel selection.
+     * Eco = b / 20Mhz / 20%, Low = g / 20Mhz / 40%,
+     * Medium = g,n / 20Mhz / 80%, Max = b,g,n / 40Mhz / 100%.
      */
     fun applyWifiPreset(preset: Int) {
         val settings = wifiSettings ?: return
-        fun pick(options: List<Pair<String, String>>): String? {
+        fun pick(options: List<String>, preferred: String, fallbackLast: Boolean = false): String? {
             if (options.isEmpty()) return null
-            val idx = when (preset) {
-                0 -> 0
-                1 -> (options.size - 1) / 3
-                2 -> 2 * (options.size - 1) / 3
-                else -> options.size - 1
+            return when {
+                preferred in options -> preferred
+                fallbackLast -> options.last()
+                else -> options.first()
             }
-            return options[idx].first
         }
-        selectedMode = pick(settings.modeOptions) ?: selectedMode
-        selectedBandWidth = pick(settings.bandWidthOptions) ?: selectedBandWidth
-        selectedTxPower = pick(settings.txPowerOptions) ?: selectedTxPower
+        when (preset) {
+            0 -> {
+                selectedMode = pick(settings.standardOptions, "b") ?: selectedMode
+                selectedBandWidth = pick(settings.bandWidthOptions, "20Mhz") ?: selectedBandWidth
+                selectedTxPower = pick(settings.txPowerOptions, "20%") ?: selectedTxPower
+            }
+            1 -> {
+                selectedMode = pick(settings.standardOptions, "g") ?: selectedMode
+                selectedBandWidth = pick(settings.bandWidthOptions, "20Mhz") ?: selectedBandWidth
+                selectedTxPower = pick(settings.txPowerOptions, "40%") ?: selectedTxPower
+            }
+            2 -> {
+                selectedMode = pick(settings.standardOptions, "g,n") ?: selectedMode
+                selectedBandWidth = pick(settings.bandWidthOptions, "20Mhz") ?: selectedBandWidth
+                selectedTxPower = pick(settings.txPowerOptions, "80%") ?: selectedTxPower
+            }
+            else -> {
+                selectedMode = pick(settings.standardOptions, "b,g,n", fallbackLast = true) ?: selectedMode
+                selectedBandWidth = pick(settings.bandWidthOptions, "40Mhz", fallbackLast = true) ?: selectedBandWidth
+                selectedTxPower = pick(settings.txPowerOptions, "100%") ?: selectedTxPower
+            }
+        }
         applyWifiAdvanced()
     }
 
@@ -286,7 +310,7 @@ class RouterViewModel(application: Application) : AndroidViewModel(application) 
             if (ok) {
                 val blocked = routerClient.getBlockedMacs()
                 blockedMacs = blocked.macs
-                macFilterEnabled = blocked.filterEnabled
+                macFilterPolicy = blocked.aclPolicy
             }
             isLoading = false
         }
@@ -297,8 +321,8 @@ class RouterViewModel(application: Application) : AndroidViewModel(application) 
         selectedDevice = null
         viewModelScope.launch {
             isLoading = true
-            loaderMessage = "Kicking device for 8 seconds..."
-            routerClient.kickDevice(dev.macAddress, dev.hostName)
+            loaderMessage = "Kicking device for 5 seconds..."
+            routerClient.kickDevice(dev.macAddress)
             isLoading = false
         }
     }
@@ -336,7 +360,12 @@ class RouterViewModel(application: Application) : AndroidViewModel(application) 
         viewModelScope.launch {
             isLoading = true
             loaderMessage = "Sending MAC filter block rule..."
-            routerClient.blockMacAddress(dev.macAddress, dev.hostName)
+            val ok = routerClient.blockMacAddress(dev.macAddress)
+            if (ok) {
+                val blocked = routerClient.getBlockedMacs()
+                blockedMacs = blocked.macs
+                macFilterPolicy = blocked.aclPolicy
+            }
             isLoading = false
         }
     }

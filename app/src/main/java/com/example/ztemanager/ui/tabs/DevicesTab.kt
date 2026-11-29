@@ -195,7 +195,7 @@ fun DeviceActionModal(
                 }
 
                 Spacer(Modifier.height(16.dp))
-                StudioButton(text = "Kick (8s)", bgColor = StatusIdle, onClick = onKick)
+                StudioButton(text = "Kick (5s)", bgColor = StatusIdle, onClick = onKick)
                 Spacer(Modifier.height(8.dp))
                 StudioButton(text = "Block MAC Address", bgColor = StatusDnd, onClick = onBlock)
                 Spacer(Modifier.height(8.dp))

@@ -13,6 +13,7 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
@@ -20,16 +21,10 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
-import androidx.compose.material3.Slider
-import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.Switch
 import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableFloatStateOf
-import androidx.compose.runtime.remember
-import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -66,8 +61,10 @@ fun WifiTab(
     onBandWidthSelected: (String) -> Unit,
     selectedTxPower: String?,
     onTxPowerSelected: (String) -> Unit,
+    selectedChannel: String?,
+    onChannelSelected: (String) -> Unit,
     blockedMacs: List<String>,
-    macFilterEnabled: Boolean?,
+    aclPolicy: String,
     onRefresh: () -> Unit,
     onSaveSsid: () -> Unit,
     onSavePassword: () -> Unit,
@@ -183,16 +180,16 @@ fun WifiTab(
             )
             Spacer(Modifier.height(14.dp))
 
-            if (settings != null && settings.modeOptions.isNotEmpty()) {
-                StudioInputLabel("WLAN MODE")
+            if (settings != null && settings.standardOptions.isNotEmpty()) {
+                StudioInputLabel("WLAN MODE (STANDARD)")
                 OptionChips(
-                    options = settings.modeOptions,
+                    options = settings.standardOptions,
                     selected = selectedMode,
                     onSelected = onModeSelected
                 )
                 Spacer(Modifier.height(12.dp))
             } else if (settings != null) {
-                Text("WLAN mode: ${settings.wlanMode ?: "--"}", color = TextMuted, fontSize = 12.sp, fontFamily = FontFamily.Monospace)
+                Text("WLAN mode: ${settings.standard.ifBlank { "--" }}", color = TextMuted, fontSize = 12.sp, fontFamily = FontFamily.Monospace)
                 Spacer(Modifier.height(12.dp))
             }
 
@@ -205,7 +202,20 @@ fun WifiTab(
                 )
                 Spacer(Modifier.height(12.dp))
             } else if (settings != null) {
-                Text("Channel width: ${settings.bandWidth ?: "--"}", color = TextMuted, fontSize = 12.sp, fontFamily = FontFamily.Monospace)
+                Text("Channel width: ${settings.bandWidth.ifBlank { "--" }}", color = TextMuted, fontSize = 12.sp, fontFamily = FontFamily.Monospace)
+                Spacer(Modifier.height(12.dp))
+            }
+
+            if (settings != null && settings.channelOptions.isNotEmpty()) {
+                StudioInputLabel("CHANNEL")
+                OptionChips(
+                    options = settings.channelOptions,
+                    selected = selectedChannel,
+                    onSelected = onChannelSelected
+                )
+                Spacer(Modifier.height(12.dp))
+            } else if (settings != null) {
+                Text("Channel: ${settings.channel.ifBlank { "--" }}", color = TextMuted, fontSize = 12.sp, fontFamily = FontFamily.Monospace)
                 Spacer(Modifier.height(12.dp))
             }
 
@@ -217,31 +227,16 @@ fun WifiTab(
                     onSelected = onTxPowerSelected
                 )
                 Spacer(Modifier.height(12.dp))
-            } else if (settings?.txPower?.toFloatOrNull() != null) {
-                StudioInputLabel("TRANSMIT POWER (%)")
-                var sliderValue by remember(settings?.txPower) {
-                    mutableFloatStateOf(settings?.txPower?.toFloatOrNull() ?: 100f)
-                }
-                Slider(
-                    value = sliderValue,
-                    onValueChange = { sliderValue = it },
-                    onValueChangeFinished = { onTxPowerSelected(sliderValue.toInt().toString()) },
-                    valueRange = 0f..100f,
-                    steps = 19,
-                    colors = SliderDefaults.colors(thumbColor = Accent, activeTrackColor = Accent, inactiveTrackColor = Surface2)
-                )
-                Text("${sliderValue.toInt()}%", color = TextMuted, fontSize = 12.sp, fontFamily = FontFamily.Monospace)
-                Spacer(Modifier.height(12.dp))
             } else if (settings != null) {
-                Text("Transmit power: ${settings.txPower ?: "--"}", color = TextMuted, fontSize = 12.sp, fontFamily = FontFamily.Monospace)
+                Text("Transmit power: ${settings.txPower.ifBlank { "--" }}", color = TextMuted, fontSize = 12.sp, fontFamily = FontFamily.Monospace)
                 Spacer(Modifier.height(12.dp))
             }
 
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                StudioButton(text = "Eco", bgColor = Surface2, modifier = Modifier.weight(1f), onClick = { onPreset(0) })
-                StudioButton(text = "Low", bgColor = Surface2, modifier = Modifier.weight(1f), onClick = { onPreset(1) })
-                StudioButton(text = "Medium", bgColor = Surface2, modifier = Modifier.weight(1f), onClick = { onPreset(2) })
-                StudioButton(text = "Max", bgColor = Accent, modifier = Modifier.weight(1f), onClick = { onPreset(3) })
+                StudioButton(text = "Eco", bgColor = Surface2, modifier = Modifier.weight(1f), fontSize = 13.sp, onClick = { onPreset(0) })
+                StudioButton(text = "Low", bgColor = Surface2, modifier = Modifier.weight(1f), fontSize = 13.sp, onClick = { onPreset(1) })
+                StudioButton(text = "Medium", bgColor = Surface2, modifier = Modifier.weight(1f), fontSize = 13.sp, onClick = { onPreset(2) })
+                StudioButton(text = "Max", bgColor = Accent, modifier = Modifier.weight(1f), fontSize = 13.sp, onClick = { onPreset(3) })
             }
             Spacer(Modifier.height(10.dp))
             StudioButton(text = "Apply Speed Settings", bgColor = Accent, onClick = onApplyAdvanced)
@@ -257,7 +252,7 @@ fun WifiTab(
                 Column {
                     Text("Blocked MACs", color = TextMain, fontSize = 16.sp, fontWeight = FontWeight.Bold)
                     Text(
-                        text = "Filter: ${when (macFilterEnabled) { true -> "Enabled"; false -> "Disabled"; null -> "Unknown" }} - ${blockedMacs.size} rule(s)",
+                        text = "Filter mode: $aclPolicy - ${blockedMacs.size} rule(s)",
                         color = TextMuted,
                         fontSize = 12.sp
                     )
@@ -275,7 +270,7 @@ fun WifiTab(
             }
             Spacer(Modifier.height(10.dp))
             if (blockedMacs.isEmpty()) {
-                Text("No MAC filter rules found on the router.", color = TextMuted, fontSize = 13.sp)
+                Text("No blocked devices", color = TextMuted, fontSize = 13.sp)
             } else {
                 blockedMacs.forEach { mac ->
                     Row(
@@ -292,12 +287,14 @@ fun WifiTab(
                             fontFamily = FontFamily.Monospace,
                             modifier = Modifier.weight(1f)
                         )
-                        StudioButton(
-                            text = "Unblock",
-                            bgColor = StatusDnd,
-                            modifier = Modifier.weight(0.45f),
-                            onClick = { onUnblock(mac) }
-                        )
+                        Box(modifier = Modifier.width(104.dp)) {
+                            StudioButton(
+                                text = "Unblock",
+                                bgColor = StatusDnd,
+                                fontSize = 13.sp,
+                                onClick = { onUnblock(mac) }
+                            )
+                        }
                     }
                 }
             }
@@ -308,7 +305,7 @@ fun WifiTab(
 /** Single-select chip row backed by the router's own select options. */
 @Composable
 private fun OptionChips(
-    options: List<Pair<String, String>>,
+    options: List<String>,
     selected: String?,
     onSelected: (String) -> Unit
 ) {
@@ -318,7 +315,7 @@ private fun OptionChips(
             .horizontalScroll(rememberScrollState()),
         horizontalArrangement = Arrangement.spacedBy(8.dp)
     ) {
-        options.forEach { (value, label) ->
+        options.forEach { value ->
             val isSelected = value == selected
             Box(
                 modifier = Modifier
@@ -329,10 +326,12 @@ private fun OptionChips(
                     .padding(horizontal = 14.dp, vertical = 8.dp)
             ) {
                 Text(
-                    text = label.ifBlank { value },
+                    text = value,
                     color = TextMain,
                     fontSize = 12.sp,
-                    fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Normal
+                    fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Normal,
+                    maxLines = 1,
+                    softWrap = false
                 )
             }
         }

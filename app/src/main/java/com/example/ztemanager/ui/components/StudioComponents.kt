@@ -38,6 +38,7 @@ import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.unit.TextUnit
 import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.Dp
@@ -197,6 +198,7 @@ fun StudioButton(
     text: String,
     bgColor: Color,
     modifier: Modifier = Modifier,
+    fontSize: TextUnit = 14.sp,
     onClick: () -> Unit
 ) {
     Button(
@@ -207,7 +209,13 @@ fun StudioButton(
             .fillMaxWidth()
             .height(48.dp)
     ) {
-        Text(text, fontWeight = FontWeight.Bold, fontSize = 14.sp)
+        Text(
+            text,
+            fontWeight = FontWeight.Bold,
+            fontSize = fontSize,
+            maxLines = 1,
+            softWrap = false
+        )
     }
 }
 

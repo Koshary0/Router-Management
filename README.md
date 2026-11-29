@@ -18,8 +18,9 @@ Built with Kotlin and Jetpack Compose. The UI is entirely in English (LTR).
 - **Devices tab:** connected DHCP clients (name, IP, MAC, lease time) from
   `net_dhcp_dynamic_t.gch`. Device names are decoded from the firmware's
   `\xHH` hex escapes. Tapping a device offers:
-  - **Kick (8s):** drops the device via a temporary MAC filter rule that is
-    removed again after 8 seconds — this model has no native deauth.
+  - **Kick (5s):** drops the device via a temporary MAC filter rule that is
+    deleted again after 5 seconds — this model has no native deauth.
+    Both steps are verified against the router's own responses.
   - **Block MAC Address:** adds a permanent MAC filter rule.
 - **Wi-Fi tab:**
   - Change the **SSID** and toggle **Hide SSID** (`net_wlan_essid_t.gch`).
@@ -28,10 +29,12 @@ Built with Kotlin and Jetpack Compose. The UI is entirely in English (LTR).
     displayed or logged.
   - **Wi-Fi Speed Control** (`net_11n_conf_t.gch`): this router exposes no
     verified per-device rate limit page, so speed is influenced via WLAN
-    mode (`Standard`), channel width (`BandWidth`) and transmit power
-    (`TxPower`), using the router's *own* select options, with
-    Eco / Low / Medium / Max presets.
-  - **Blocked MACs list** with per-rule **Unblock**
+    mode (`Standard`), channel width (`BandWidth`), transmit power
+    (`TxPower`) and channel (`Channel`), using the router's *own* option
+    lists, with Eco / Low / Medium / Max presets (Eco = `b` / 20Mhz / 20%,
+    Max = `b,g,n` / 40Mhz / 100%). Applying a standard also sets `11nMode`
+    to match (an `n` standard needs `11nMode=1`).
+  - **Blocked MACs list** showing the ACL policy, with per-rule **Unblock**
     (`net_wlan_MacFilter_t.gch`).
 - **Terminal tab:** a live log of every network request and result
   (capped at 300 lines), a button to dump the raw DSL keys, and
@@ -40,18 +43,45 @@ Built with Kotlin and Jetpack Compose. The UI is entirely in English (LTR).
 - **Settings tab:** gateway IP, username, password, connect/disconnect,
   and **Reboot Router** (`manager_dev_conf_t.gch`).
 
-### How writes work (read-modify-write)
+### How reads and writes work (the Transfer_meaning object model)
 
-Every write uses a generic form engine: the app reads the target page's
-`fSubmit` form (router pages also carry `fLogin` and `flogout` forms,
-whose fields are never sent), changes only the intended field, and posts
-the full field set back — exactly the way the firmware's own web UI does.
-Only page names verified on this firmware are ever requested, because
-asking this router for a non-existent page drops the session. If a
-session does drop, the app performs one automatic re-login and retries.
-The router closes POST connections without a TLS `close_notify` alert;
-that specific failure is treated as "command executed" and logged as a
-warning, not an error.
+On this firmware the raw `<input value="">` attributes of a page are
+EMPTY. The real values exist only in `Transfer_meaning('KEY','value')`
+script calls, and each key is printed twice: a template block with empty
+values first, then the real instance block. The app therefore parses
+each page's "object" as: the `fSubmit` input names, each with its LAST
+`Transfer_meaning` value (decoded: `\xHH` escapes and HTML entities).
+The visible controls (`Frm_DataRates`, `Frm_TxPower`, `Frm_BandWidth`,
+`Frm_Mode`) are static selects OUTSIDE `fSubmit`; their option lists are
+read from the page HTML so the UI offers exactly what the router offers.
+
+Every write posts the full object back with only the intended fields
+changed — exactly the way the firmware's own web UI does — and then
+VERIFIES the result by parsing the object out of the POST response
+(refetching once when the response carries no state). Details that
+matter on this firmware:
+
+- WLAN pages apply with `IF_ACTION=apply`; the Wi-Fi password lives in
+  the `KeyPassphrase` field of `net_wlan_secrity_t.gch`.
+- The MAC filter has three modes — `Disabled` / `Ban` / `Allow` — and
+  blocking only works in **Ban** mode, so the app sets it first when
+  needed. Rules are added with `IF_ACTION=new`, `IF_INDEX=-1` and the
+  0-based interface index derived from `IF_VIEWID` (WLAN1 -> 0), and
+  deleted with `IF_ACTION=delete` + `IF_INDEX=<rule position>`, where
+  the position is the rule's index in the ordered `MACAddress`
+  `Transfer_meaning` values (empty template and the
+  `00:00:00:00:00:00` / `FF:FF:FF:FF:FF:FF` placeholders are not rules).
+- Only page names verified on this firmware are ever requested, because
+  asking this router for a non-existent page drops the session. If a
+  session does drop, the app performs one automatic re-login and retries;
+  after the first login the working route (plain HTTP, or HTTPS with its
+  TLS mode) is remembered, so re-logins skip the probe and are fast.
+  Fetched Wi-Fi/MAC pages are also cached for 15 seconds, and a POST
+  response replaces the cached copy, which keeps multi-step operations
+  (mode set + add + verify) quick on this slow router.
+- The router closes POST connections without a TLS `close_notify` alert;
+  that specific failure is treated as "command executed" and logged as a
+  warning, not an error.
 
 ## Supported router
 

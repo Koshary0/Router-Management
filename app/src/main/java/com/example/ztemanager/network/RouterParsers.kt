@@ -367,6 +367,135 @@ internal fun parseMacAddresses(html: String): List<String> {
     return seen.toList()
 }
 
+/** Regex matching one `Transfer_meaning('Key','Value')` call. */
+private val transferMeaningPattern =
+    Regex("""Transfer_meaning\(\s*['"]([^'"]+)['"]\s*,\s*['"]([^'"]*)['"]\s*\)""")
+
+/**
+ * Returns ALL values printed for [key] via `Transfer_meaning` calls, in
+ * document order, fully decoded (HTML entities + ZTE \xHH escapes).
+ *
+ * This matters on the ZXHN H108N V2.5: pages print each object twice —
+ * first a template block with empty values, then the real instance block —
+ * and multi-instance objects (MAC filter rules) print one value per rule.
+ * Callers that need "the current value" take the LAST entry; callers that
+ * need per-instance values (MAC rules) use the whole ordered list.
+ */
+internal fun parseTransferValues(html: String, key: String): List<String> {
+    val result = mutableListOf<String>()
+    transferMeaningPattern.findAll(html).forEach { match ->
+        if (match.groupValues[1] == key) {
+            result.add(decodeFieldValue(match.groupValues[2]))
+        }
+    }
+    return result
+}
+
+/**
+ * Parses the firmware "object" carried by one form (default `fSubmit`):
+ * the form's `<input>` names (name attribute, falling back to id), each
+ * with its effective value.
+ *
+ * On this firmware the raw `<input value="">` attributes are EMPTY — the
+ * real values exist only in `Transfer_meaning` script calls, where each
+ * key repeats (template block first, real values last). So the value of a
+ * field is the LAST `Transfer_meaning` value for its key anywhere on the
+ * page, decoded; only when the key never appears in a `Transfer_meaning`
+ * call is the input's own `value` attribute used.
+ *
+ * Submit/button/image/file/reset inputs are skipped. Checkbox/radio
+ * inputs are included with their `Transfer_meaning` value when present,
+ * otherwise only when checked (default value "on"), mirroring the generic
+ * form engine. Document order of the inputs is preserved, so posting the
+ * resulting map back reproduces the firmware's own full-object POST.
+ */
+internal fun parseObjectFields(
+    html: String,
+    formName: String = "fSubmit"
+): LinkedHashMap<String, String> {
+    // Last Transfer_meaning value per key wins (template block is first,
+    // the real instance block is last).
+    val transferValues = HashMap<String, String>()
+    transferMeaningPattern.findAll(html).forEach { match ->
+        transferValues[match.groupValues[1]] = decodeFieldValue(match.groupValues[2])
+    }
+
+    val block = extractFormBlock(html, formName)
+    val result = LinkedHashMap<String, String>()
+    val inputTag = Regex("""<input\b[^>]*>""", RegexOption.IGNORE_CASE)
+    inputTag.findAll(block).forEach { tag ->
+        val key = attrValue(tag.value, "name") ?: attrValue(tag.value, "id")
+            ?: return@forEach
+        val type = (attrValue(tag.value, "type") ?: "text").lowercase()
+        if (type in setOf("submit", "button", "image", "file", "reset")) return@forEach
+        val transferValue = transferValues[key]
+        if (type == "checkbox" || type == "radio") {
+            when {
+                transferValue != null -> result[key] = transferValue
+                Regex("""\bchecked\b""", RegexOption.IGNORE_CASE)
+                    .containsMatchIn(tag.value) ->
+                    result[key] = decodeFieldValue(attrValue(tag.value, "value") ?: "on")
+                // Unchecked and no Transfer_meaning value: not submitted.
+            }
+        } else {
+            result[key] = transferValue
+                ?: decodeFieldValue(attrValue(tag.value, "value") ?: "")
+        }
+    }
+    return result
+}
+
+/**
+ * Returns the option VALUES of the `<select>` whose id or name equals
+ * [selectIdOrName] (case-insensitive), searching the WHOLE page.
+ *
+ * The WLAN pages render their visible controls (Frm_DataRates,
+ * Frm_TxPower, Frm_BandWidth, Frm_Mode, ...) as static HTML/JS OUTSIDE
+ * fSubmit; page JavaScript copies the chosen value into the hidden object
+ * field before submitting. These static selects are therefore the only
+ * source of the router's real option lists.
+ */
+internal fun parseStaticSelectOptions(html: String, selectIdOrName: String): List<String> {
+    val selectBlock = Regex(
+        """<select\b[^>]*>(.*?)</select\s*>""",
+        setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL)
+    )
+    for (sel in selectBlock.findAll(html)) {
+        val openTag = sel.value.substringBefore(">")
+        val id = attrValue(openTag, "id")
+        val name = attrValue(openTag, "name")
+        if (id.equals(selectIdOrName, ignoreCase = true) ||
+            name.equals(selectIdOrName, ignoreCase = true)
+        ) {
+            return parseOptions(sel.groupValues[1]).map { it.first }
+        }
+    }
+    return emptyList()
+}
+
+/**
+ * Expands the firmware's `ChannelsInUse` value (e.g. "1-13") into the
+ * channel option list offered by the UI: "Auto" first, then each channel
+ * number. Falls back to Auto + 1..13 when the value is missing or cannot
+ * be parsed.
+ */
+internal fun expandChannelOptions(channelsInUse: String): List<String> {
+    val range = Regex("""(\d+)\s*-\s*(\d+)""").find(channelsInUse)
+    val channels: List<Int> = if (range != null) {
+        val from = range.groupValues[1].toInt()
+        val to = range.groupValues[2].toInt()
+        if (from in 1..14 && to in from..14) (from..to).toList() else emptyList()
+    } else {
+        Regex("""\d+""").findAll(channelsInUse)
+            .map { it.value.toInt() }
+            .filter { it in 1..14 }
+            .distinct()
+            .toList()
+    }
+    val numbers = channels.ifEmpty { (1..13).toList() }
+    return listOf("Auto") + numbers.map { it.toString() }
+}
+
 /** Lowercase hex SHA-256 of [input], always encoded as UTF-8. */
 internal fun sha256(input: String): String {
     val bytes = MessageDigest.getInstance("SHA-256").digest(input.toByteArray(Charsets.UTF_8))
