@@ -1,0 +1,24 @@
+# Gradle
+.gradle/
+build/
+*/build/
+
+# Android Studio / IntelliJ
+.idea/
+*.iml
+local.properties
+
+# Generated APKs / bundles
+*.apk
+*.aab
+ZteRouterStudio.apk
+
+# OS / editor noise
+.DS_Store
+Thumbs.db
+*.swp
+
+# Signing material — NEVER commit keystores or passwords
+*.keystore
+*.jks
+keystore.properties

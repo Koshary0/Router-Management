@@ -1,7 +1,25 @@
 <?xml version="1.0" encoding="utf-8"?>
+<!--
+    The router admin pages are served over plain HTTP on the local network,
+    so cleartext must be allowed — but only to the router itself.
+
+    NOTE: Android's domain-config does NOT support CIDR ranges or wildcards
+    for IP addresses, so every common private gateway address has to be
+    listed explicitly. If your gateway uses a different private IP, add it
+    here (and it must be a literal IP/hostname, not a subnet).
+-->
 <network-security-config>
     <domain-config cleartextTrafficPermitted="true">
-        <domain includeSubdomains="false">192.168.1.1</domain>
         <domain includeSubdomains="false">192.168.0.1</domain>
+        <domain includeSubdomains="false">192.168.1.1</domain>
+        <domain includeSubdomains="false">192.168.1.254</domain>
+        <domain includeSubdomains="false">192.168.0.254</domain>
+        <domain includeSubdomains="false">192.168.8.1</domain>
+        <domain includeSubdomains="false">192.168.100.1</domain>
+        <domain includeSubdomains="false">10.0.0.1</domain>
+        <domain includeSubdomains="false">10.0.0.138</domain>
+        <domain includeSubdomains="false">10.1.1.1</domain>
+        <domain includeSubdomains="false">172.16.0.1</domain>
+        <domain includeSubdomains="false">172.16.1.1</domain>
     </domain-config>
 </network-security-config>
